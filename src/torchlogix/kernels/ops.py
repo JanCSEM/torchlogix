@@ -191,3 +191,78 @@ def tree_fold(x, leaf_r, leaf_t, thr, tstride: int, pos, w, depth: int,
     need_arg = bool(torch.is_grad_enabled() and w.requires_grad)
     y, _ = tree_fold_fwd(x, leaf_r, leaf_t, thr, tstride, pos, w, depth, out_bf16, need_arg)
     return y
+
+
+# ----------------------------------------------------------------------------------
+# Slot mixture: K single-gate slots per output channel are evaluated, weighted by their
+# probabilities and summed inside the kernel (no (B, K*N, Q) tensor); the window max of a
+# fused pool is taken on the mixture. Backward recomputes the slot gates.
+#
+#   slot_fwd(x, leaf, pos, w, pr, binary, need_arg) -> (y, arg)
+#   slot_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx) -> (gx, gw, gp)
+# ----------------------------------------------------------------------------------
+
+@torch.library.custom_op("torchlogix::slot_fwd", mutates_args=())
+def slot_fwd(x: torch.Tensor, leaf: torch.Tensor, pos: torch.Tensor, w: torch.Tensor, pr: torch.Tensor,
+             binary: bool, need_arg: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+    impl = _impl(resolve_lang(x.device.type))
+    if impl is None:
+        y, arg = reference.slot_forward(x, leaf, pos, w, pr, binary)
+        if not need_arg or pos.shape[1] == 1:
+            arg = arg.new_empty(0)
+        return y.contiguous(), arg.contiguous()
+    return impl.slot_fwd(x, leaf, pos, w, pr, binary, need_arg)
+
+
+@slot_fwd.register_fake
+def _(x, leaf, pos, w, pr, binary, need_arg):
+    b, (k, n), (q, win) = x.shape[0], pr.shape, pos.shape
+    y = x.new_empty((b, n, q), dtype=torch.float32)
+    arg = x.new_empty((b, n, q) if (need_arg and win > 1) else (0,), dtype=torch.uint8)
+    return y, arg
+
+
+@torch.library.custom_op("torchlogix::slot_bwd", mutates_args=())
+def slot_bwd(gy: torch.Tensor, x: torch.Tensor, leaf: torch.Tensor, pos: torch.Tensor, arg: torch.Tensor,
+             w: torch.Tensor, pr: torch.Tensor, binary: bool, need_gx: bool
+             ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_gx = bool(need_gx and not binary)
+    impl = _impl(resolve_lang(x.device.type))
+    if impl is None:
+        gx, gw, gp = reference.slot_backward(gy, x, leaf, pos, w, pr, binary, need_gx)
+    else:
+        gx, gw, gp = impl.slot_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx)
+    if gx is None:
+        gx = gw.new_empty(0)
+    return gx, gw, gp
+
+
+@slot_bwd.register_fake
+def _(gy, x, leaf, pos, arg, w, pr, binary, need_gx):
+    gx = x.new_empty(x.shape if (need_gx and not binary) else (0,), dtype=torch.float32)
+    return gx, torch.empty_like(w), torch.empty_like(pr)
+
+
+def _slot_setup(ctx, inputs, output):
+    x, leaf, pos, w, pr, binary, need_arg = inputs
+    _, arg = output
+    ctx.save_for_backward(x, leaf, pos, arg, w, pr)
+    ctx.binary = binary
+
+
+def _slot_backward(ctx, gy, _garg):
+    x, leaf, pos, arg, w, pr = ctx.saved_tensors
+    need_gx = bool(ctx.needs_input_grad[0])
+    gx, gw, gp = slot_bwd(gy, x, leaf, pos, arg, w, pr, ctx.binary, need_gx)
+    gx = gx.to(x.dtype) if need_gx else None
+    return gx, None, None, gw, gp, None, None
+
+
+slot_fwd.register_autograd(_slot_backward, setup_context=_slot_setup)
+
+
+def slot_mix(x: torch.Tensor, leaf, pos, w, pr, binary: bool) -> torch.Tensor:
+    """Run the fused slot-mixture op; returns y (B, N, Q) for `pr` (K, N) and the K*N slot gates (slot-major)."""
+    need_arg = bool(torch.is_grad_enabled() and (w.requires_grad or x.requires_grad or pr.requires_grad))
+    y, _ = slot_fwd(x, leaf, pos, w, pr, binary, need_arg)
+    return y

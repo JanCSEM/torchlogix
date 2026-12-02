@@ -255,6 +255,151 @@ def bwd(gy, x, leaf, pos, arg, w, depth, binary, need_gx, fold=None):
     return (gx if need_gx and not binary else None), gw
 
 
+# ----------------------------------------------------------------------------------
+# Slot mixture: K single-gate (LUT2) slots per output channel, evaluated at every window
+# position, weighted by the slot probabilities and summed in registers; the max over the
+# pool window is taken on the mixture. One program = one channel n and BLOCK items (b, q).
+# Only (B, N, Q) is written; backward recomputes the slot gates of the arg-max position.
+# ----------------------------------------------------------------------------------
+
+@triton.jit
+def _slot_taps(x_ptr, leaf_ptr, kk, b, p, ok, P, Nsrc, BINARY: tl.constexpr):
+    """Both taps of slot gate kk at position p for the items b; (la, lb) are the input indices."""
+    lbase = leaf_ptr + (kk.to(tl.int64) * P + p) * 2
+    la = tl.load(lbase, mask=ok, other=0)
+    lb = tl.load(lbase + 1, mask=ok, other=0)
+    xb = x_ptr + b.to(tl.int64) * Nsrc
+    a = tl.load(xb + la, mask=ok, other=0)
+    c = tl.load(xb + lb, mask=ok, other=0)
+    if not BINARY:
+        a = a.to(tl.float32)
+        c = c.to(tl.float32)
+    return a, c, la, lb
+
+
+@triton.jit
+def _slot_value(a, c, w0, w1, w2, w3, BINARY: tl.constexpr):
+    if BINARY:
+        return tl.where(a != 0, tl.where(c != 0, w3, w2), tl.where(c != 0, w1, w0))
+    else:
+        return _lut(a, c, w0, w1, w2, w3)
+
+
+@triton.jit
+def _slot_fwd_kernel(x_ptr, leaf_ptr, pos_ptr, w_ptr, pr_ptr, y_ptr, arg_ptr, B, N, P, Q, Nsrc,
+                     K: tl.constexpr, WIN: tl.constexpr, BINARY: tl.constexpr,
+                     STORE_ARG: tl.constexpr, BLOCK: tl.constexpr):
+    n = tl.program_id(0)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < B * Q
+    b = i // Q
+    q = i % Q
+    best = tl.full([BLOCK], float("-inf"), tl.float32)
+    arg = tl.zeros([BLOCK], dtype=tl.int32)
+    for j in tl.static_range(WIN):
+        p = tl.load(pos_ptr + q * WIN + j, mask=valid, other=-1)
+        ok = valid & (p >= 0)
+        mix = tl.zeros([BLOCK], dtype=tl.float32)
+        for s in tl.static_range(K):
+            kk = s * N + n
+            a, c, la, lb = _slot_taps(x_ptr, leaf_ptr, kk, b, p, ok, P, Nsrc, BINARY)
+            y = _slot_value(a, c, tl.load(w_ptr + kk * 4), tl.load(w_ptr + kk * 4 + 1),
+                            tl.load(w_ptr + kk * 4 + 2), tl.load(w_ptr + kk * 4 + 3), BINARY)
+            mix = mix + tl.load(pr_ptr + kk) * y
+        # same rule as max_pool2d: first max on ties, a NaN always replaces (propagates)
+        upd = ok & ((mix > best) | (mix != mix))
+        best = tl.where(upd, mix, best)
+        arg = tl.where(upd, j, arg)
+    o = (b.to(tl.int64) * N + n) * Q + q
+    tl.store(y_ptr + o, best, mask=valid)
+    if STORE_ARG:
+        tl.store(arg_ptr + o, arg.to(tl.uint8), mask=valid)
+
+
+@triton.jit
+def _slot_bwd_kernel(gy_ptr, x_ptr, leaf_ptr, pos_ptr, arg_ptr, w_ptr, pr_ptr, gx_ptr, gw_ptr, gp_ptr,
+                     B, N, P, Q, Nsrc, K: tl.constexpr, WIN: tl.constexpr, BINARY: tl.constexpr,
+                     NEED_GX: tl.constexpr, BLOCK: tl.constexpr):
+    n = tl.program_id(0)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < B * Q
+    b = i // Q
+    q = i % Q
+    o = (b.to(tl.int64) * N + n) * Q + q
+    if WIN > 1:
+        j = tl.load(arg_ptr + o, mask=valid, other=0).to(tl.int32)
+    else:
+        j = 0
+    p = tl.load(pos_ptr + q * WIN + j, mask=valid, other=-1)
+    ok = valid & (p >= 0)
+    g = tl.load(gy_ptr + o, mask=ok, other=0.0).to(tl.float32)
+    for s in tl.static_range(K):
+        kk = s * N + n
+        a, c, la, lb = _slot_taps(x_ptr, leaf_ptr, kk, b, p, ok, P, Nsrc, BINARY)
+        w0 = tl.load(w_ptr + kk * 4)
+        w1 = tl.load(w_ptr + kk * 4 + 1)
+        w2 = tl.load(w_ptr + kk * 4 + 2)
+        w3 = tl.load(w_ptr + kk * 4 + 3)
+        y = _slot_value(a, c, w0, w1, w2, w3, BINARY)
+        gs = g * tl.load(pr_ptr + kk)
+        zero = tl.zeros([BLOCK], dtype=tl.float32)
+        tl.atomic_add(gp_ptr + kk, tl.sum(g * y, axis=0))
+        if BINARY:
+            pa = a != 0
+            pb = c != 0
+            na = a == 0
+            nb = c == 0
+            tl.atomic_add(gw_ptr + kk * 4, tl.sum(tl.where(na & nb, gs, zero), axis=0))
+            tl.atomic_add(gw_ptr + kk * 4 + 1, tl.sum(tl.where(na & pb, gs, zero), axis=0))
+            tl.atomic_add(gw_ptr + kk * 4 + 2, tl.sum(tl.where(pa & nb, gs, zero), axis=0))
+            tl.atomic_add(gw_ptr + kk * 4 + 3, tl.sum(tl.where(pa & pb, gs, zero), axis=0))
+        else:
+            tl.atomic_add(gw_ptr + kk * 4, tl.sum(gs * ((1.0 - a) * (1.0 - c)), axis=0))
+            tl.atomic_add(gw_ptr + kk * 4 + 1, tl.sum(gs * ((1.0 - a) * c), axis=0))
+            tl.atomic_add(gw_ptr + kk * 4 + 2, tl.sum(gs * (a * (1.0 - c)), axis=0))
+            tl.atomic_add(gw_ptr + kk * 4 + 3, tl.sum(gs * (a * c), axis=0))
+            if NEED_GX:
+                ga = gs * ((w2 - w0) * (1.0 - c) + (w3 - w1) * c)
+                gb = gs * ((w1 - w0) * (1.0 - a) + (w3 - w2) * a)
+                xg = gx_ptr + b.to(tl.int64) * Nsrc
+                tl.atomic_add(xg + la, ga, mask=ok)
+                tl.atomic_add(xg + lb, gb, mask=ok)
+
+
+def slot_fwd(x, leaf, pos, w, pr, binary, need_arg):
+    """x (B, Nsrc); leaf (K*N, P, 2, 1) slot-major; pos (Q, WIN); w (K*N*4); pr (K, N) fp32."""
+    b, nsrc = x.shape
+    k, n = pr.shape
+    p = leaf.shape[1]
+    q, win = pos.shape
+    y = torch.empty(b, n, q, dtype=torch.float32, device=x.device)
+    store_arg = bool(need_arg and win > 1)
+    arg = torch.empty(b, n, q, dtype=torch.uint8, device=x.device) if store_arg else \
+        torch.empty(0, dtype=torch.uint8, device=x.device)
+    grid = _grid(n, b * q, 128)
+    _slot_fwd_kernel[grid](x, leaf, pos, w, pr, y, arg, b, n, p, q, nsrc,
+                           K=k, WIN=win, BINARY=binary, STORE_ARG=store_arg, BLOCK=128,
+                           enable_fp_fusion=False)
+    return y, arg
+
+
+def slot_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx):
+    b, nsrc = x.shape
+    k, n = pr.shape
+    p = leaf.shape[1]
+    q, win = pos.shape
+    gw = torch.zeros_like(w, dtype=torch.float32)
+    gp = torch.zeros(k, n, dtype=torch.float32, device=x.device)
+    need_gx = bool(need_gx and not binary)
+    gx = torch.zeros(b, nsrc, dtype=torch.float32, device=x.device) if need_gx else \
+        torch.empty(0, dtype=torch.float32, device=x.device)
+    grid = _grid(n, b * q, 128)
+    _slot_bwd_kernel[grid](gy.contiguous(), x, leaf, pos, arg, w, pr, gx, gw, gp, b, n, p, q, nsrc,
+                           K=k, WIN=win, BINARY=binary, NEED_GX=need_gx, BLOCK=128,
+                           enable_fp_fusion=False)
+    return gx, gw, gp
+
+
 @triton.jit
 def _fold_bits_kernel(x_ptr, leaf_ptr, leaf_t_ptr, thr_ptr, out_ptr, K, P, Nsrc, tstride,
                       S0: tl.constexpr, BLOCK: tl.constexpr):

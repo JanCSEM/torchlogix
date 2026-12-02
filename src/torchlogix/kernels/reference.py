@@ -161,3 +161,77 @@ def backward_autograd(gy, x, leaf, pos, w, depth, binary, need_gx, fold=None):
         ins = [ww] + ([xx] if need_gx and not binary else [])
         g = torch.autograd.grad(y, ins, gy.float())
     return (g[1] if len(g) > 1 else None), g[0]
+
+
+def slot_forward(x, leaf, pos, w, pr, binary):
+    """Slot mixture, (B, N, Q) and the first-max window slot (B, N, Q) uint8 (empty for WIN = 1).
+
+    x (B, Nsrc); leaf (K*N, P, 2, 1) slot-major (slot s of channel n is row s*N + n); pos (Q, WIN);
+    w (K*N*4) the slot LUT tables; pr (K, N) slot probabilities. Per window position the K slot gates are
+    summed in slot order with their probabilities, then the max over the window is taken on that mixture.
+    """
+    k, n = pr.shape
+    posc = pos.long().clamp(min=0)
+    idx = leaf.long()[:, posc, :, 0]                                  # (K*N, Q, WIN, 2)
+    leaves = x[:, idx]                                                # (B, K*N, Q, WIN, 2)
+    a, b = leaves[..., 0], leaves[..., 1]
+    wk = w.view(k * n, 4)[None, :, None, None]
+    if binary:
+        ab, bb = a.bool(), b.bool()
+        g = torch.where(ab, torch.where(bb, wk[..., 3], wk[..., 2]), torch.where(bb, wk[..., 1], wk[..., 0]))
+    else:
+        g = lut(a.float(), b.float(), wk[..., 0], wk[..., 1], wk[..., 2], wk[..., 3])
+    g = g.view(x.shape[0], k, n, *g.shape[2:])                        # (B, K, N, Q, WIN)
+    mix = pr[0][None, :, None, None] * g[:, 0]
+    for s in range(1, k):
+        mix = mix + pr[s][None, :, None, None] * g[:, s]
+    q, win = pos.shape
+    if win == 1:
+        return mix[..., 0], mix.new_zeros(0, dtype=torch.uint8)
+    mix = torch.where((pos >= 0)[None, None], mix, torch.full_like(mix, float("-inf")))
+    y, arg = mix.max(dim=-1)
+    return y, arg.to(torch.uint8)
+
+
+def slot_backward(gy, x, leaf, pos, w, pr, binary, need_gx):
+    """(gx or None, gw, gp) of `slot_forward` with the kernels' algorithm: only the first-max window position of
+    each output gets gradient, the K slot gates are recomputed there, grad_w and grad_pr are summed over samples
+    and positions and grad_x is scatter-added. Runs without autograd (custom-op bodies cannot differentiate)."""
+    k, n = pr.shape
+    bsz, nsrc = x.shape
+    q, win = pos.shape
+    _, arg = slot_forward(x, leaf, pos, w, pr, binary)
+    sel = arg.long() if win > 1 else torch.zeros(bsz, n, q, dtype=torch.long)
+    p = pos.long()[torch.arange(q)[None, None, :], sel]                         # (B, N, Q) position of each output
+    ok = (p >= 0).float()
+    p = p.clamp(min=0)
+    g = gy.float() * ok
+    leaf4 = leaf.long().view(k, n, leaf.shape[1], 2)
+    nidx = torch.arange(n)[None, :, None]
+    rows = torch.arange(bsz)[:, None, None]
+    w4 = w.view(k, n, 4)
+    gw = torch.zeros(k, n, 4, dtype=torch.float32)
+    gp = torch.zeros(k, n, dtype=torch.float32)
+    gx = torch.zeros(bsz, nsrc, dtype=torch.float32) if need_gx and not binary else None
+    for s in range(k):
+        ia, ib = leaf4[s][nidx, p, 0], leaf4[s][nidx, p, 1]                      # (B, N, Q)
+        a, b = x[rows, ia], x[rows, ib]
+        w0, w1, w2, w3 = (w4[s, :, e][None, :, None] for e in range(4))
+        if binary:
+            ab, bb = a.bool(), b.bool()
+            bas = [(~ab & ~bb), (~ab & bb), (ab & ~bb), (ab & bb)]
+            bas = [m.to(torch.float32) for m in bas]
+            y = torch.where(ab, torch.where(bb, w3, w2), torch.where(bb, w1, w0))
+        else:
+            a, b = a.float(), b.float()
+            bas = [(1 - a) * (1 - b), (1 - a) * b, a * (1 - b), a * b]
+            y = lut(a, b, w0, w1, w2, w3)
+        gs = g * pr[s][None, :, None]
+        gp[s] = (g * y).sum(dim=(0, 2))
+        gw[s] = torch.stack([(gs * m).sum(dim=(0, 2)) for m in bas], dim=-1)
+        if gx is not None:
+            ga = gs * ((w2 - w0) * (1 - b) + (w3 - w1) * b)
+            gb = gs * ((w1 - w0) * (1 - a) + (w3 - w2) * a)
+            for gg, ii in ((ga, ia), (gb, ib)):
+                gx.view(-1).index_add_(0, (rows * nsrc + ii).reshape(-1), gg.reshape(-1))
+    return gx, gw.reshape(-1), gp
