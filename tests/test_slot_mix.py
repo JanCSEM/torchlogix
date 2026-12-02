@@ -64,8 +64,7 @@ def test_the_triton_slot_mix_kernels_equal_the_cpu_reference(k, pooled, binary):
         x = x.to(torch.uint8)
     runs = []
     for dev in ("cpu", "cuda"):
-        xx, ww, pp = x.to(dev), w.to(dev).requires_grad_(True), pr.to(dev).requires_grad_(True)
-        xx = xx.requires_grad_(not binary)
+        xx, ww, pp = (t.detach().to(dev).clone().requires_grad_(g) for t, g in ((x, not binary), (w, True), (pr, True)))
         y = ops.slot_mix(xx, leaf.to(dev), pos.to(dev), ww, pp, binary)
         gy = torch.randn(y.shape, generator=torch.Generator().manual_seed(1)).to(dev)
         y.backward(gy)
