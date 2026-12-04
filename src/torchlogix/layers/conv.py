@@ -245,7 +245,19 @@ class _LogicConvNd(LogicBase):
             x, self.tree_weights[0], self.training,
             contraction='fc,bcsf->bcsf'
         )
-        # Process remaining levels
+        return self._reduce_levels(x)
+
+    def _reduce_levels(self, x):
+        """Tree levels 1 to ``tree_depth - 1`` on the level-0 output, then the reshape to maps.
+
+        Args:
+            x: Output of the first tree level, ``(batch_size, num_kernels, positions, 2 ** (tree_depth - 1))``
+                with the leaf index last.
+
+        Returns:
+            Tensor of shape ``(batch_size, num_kernels, out_height, out_width)``. With ``tree_depth`` 1 there is no
+            level to apply and only the reshape runs.
+        """
         for level in range(1, self.tree_depth):
             x = self.connections(x, level)
             x = x.movedim(-2, 1)
@@ -254,10 +266,8 @@ class _LogicConvNd(LogicBase):
                 contraction='fc,bcsf->bcsf'
             )
         # Reshape flattened output
-        x = x.view(x.shape[0], x.shape[1], *self.kernel_positions)
+        return x.view(x.shape[0], x.shape[1], *self.kernel_positions)
 
-        return x
-    
 
     def _forward_export_mode(self, x):
 
