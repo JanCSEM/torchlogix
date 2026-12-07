@@ -704,9 +704,14 @@ class FixedOpLUTParametrization(LUTParametrization):
         """The 0 / 1 tables."""
         return self.table(weights)
 
-    def logits(self, weight: torch.Tensor) -> torch.Tensor:
-        """Light-parametrization logits (+1 / -1) whose threshold at 0 is each gate's table."""
-        return self.table(weight) * 2.0 - 1.0
+    def logits(self, weight: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+        """Light-parametrization logits (+scale / -scale) whose threshold at 0 is each gate's table.
+
+        Args:
+            weight: Integer function index per gate.
+            scale: Magnitude of the logits; a light layer's soft forward is then the table to within sigmoid(-scale).
+        """
+        return (self.table(weight) * 2.0 - 1.0) * scale
 
     def get_luts(self, weight: torch.Tensor) -> torch.Tensor:
         return self.table(weight).bool()

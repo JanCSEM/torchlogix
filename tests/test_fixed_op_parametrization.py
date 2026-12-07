@@ -41,6 +41,7 @@ def test_tables_are_the_boolean_functions_at_binary_inputs():
     assert t[1].tolist() == [0, 0, 0, 1] and t[7].tolist() == [0, 1, 1, 1]      # and, or
     assert torch.equal(p.get_luts(w), t.bool()) and torch.equal(p.get_luts_and_ids(w)[1], w)
     assert torch.equal(p.logits(w) > 0, t.bool()) and p.logits(w).abs().unique().tolist() == [1.0]
+    assert p.logits(w, scale=16.0).abs().unique().tolist() == [16.0]
     for a in (0, 1):
         for b in (0, 1):
             x = torch.tensor([[[float(a)]], [[float(b)]]]).transpose(0, 1)       # (1, 2, 1)
