@@ -223,7 +223,11 @@ def conv_forward(layer, x):
     pooled = fuses_pool(layer)
     pos, (hq, wq) = (plan["pool_pos"], plan["pool_hw"]) if pooled else \
         (plan["id_pos"], plan["hw"])
-    y = ops.tree(xin, plan["leaf"], pos, w, layer.tree_depth, st.binary_input, _out_dtype(st))
+    probe = layer._gate_probe if layer.training and torch.is_grad_enabled() else None
+    if probe is not None:      # opt-in: the loss gradient of the level-0 gate inputs, as the probe's gradient
+        y = ops.tree_probe(xin, plan["leaf"], pos, w, probe, layer.tree_depth, st.binary_input, _out_dtype(st))
+    else:
+        y = ops.tree(xin, plan["leaf"], pos, w, layer.tree_depth, st.binary_input, _out_dtype(st))
     return y.view(x.shape[0], layer.num_kernels, hq, wq)
 
 
@@ -248,7 +252,11 @@ def dense_forward(layer, x):
     plan = _get_plan(layer, x.device)
     xin = _to_kernel_input(st, x)
     w = lookup.sample_levels_dense(layer).reshape(-1)
-    y = ops.tree(xin, plan["leaf"], plan["id_pos"], w, 1, st.binary_input, _out_dtype(st))
+    probe = layer._gate_probe if layer.training and torch.is_grad_enabled() else None
+    if probe is not None:      # opt-in: the loss gradient of the two gate inputs, as the probe's gradient
+        y = ops.tree_probe(xin, plan["leaf"], plan["id_pos"], w, probe, 1, st.binary_input, _out_dtype(st))
+    else:
+        y = ops.tree(xin, plan["leaf"], plan["id_pos"], w, 1, st.binary_input, _out_dtype(st))
     return y.view(*lead, layer.out_dim)
 
 

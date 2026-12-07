@@ -103,11 +103,15 @@ def _levels(x, leaf, pos, w, depth, binary, fold=None):
     return idx, a, b, outs
 
 
-def backward(gy, x, leaf, pos, w, depth, binary, need_gx, fold=None):
+def backward(gy, x, leaf, pos, w, depth, binary, need_gx, fold=None, want_gin=False):
     """Hand-written backward with the kernels' algorithm: arg-max window slot only,
     interior recomputed, grad_W summed over samples / positions, grad_x scatter-added.
     Returns (gx (B, Nsrc) fp32 or None, gw like w). Runs without autograd (custom-op
-    bodies cannot differentiate); tests check it against autograd of `forward`."""
+    bodies cannot differentiate); tests check it against autograd of `forward`.
+
+    With `want_gin` it returns (gx, gw, gin) where gin (B, 2, K, P, S) is the gradient of the loss with respect to
+    the two inputs of every level-0 gate at every window position (zero except at the arg-max position of each
+    output), the quantity the gathered-input tensor of the unfused forward would receive."""
     bsz, nsrc = x.shape
     k = leaf.shape[0]
     q, win = pos.shape
@@ -121,6 +125,7 @@ def backward(gy, x, leaf, pos, w, depth, binary, need_gx, fold=None):
     offs, total = level_offsets(depth, k)
     gw = torch.zeros(total, dtype=torch.float32)
     gx = torch.zeros(bsz, nsrc, dtype=torch.float32) if need_gx and not binary else None
+    gin = torch.zeros(bsz, 2, k, leaf.shape[1], 1 << (depth - 1), dtype=torch.float32) if want_gin else None
     for lvl in range(depth - 1, -1, -1):
         n = (1 << (depth - 1)) >> lvl
         wl = _level_w(w, depth, k, lvl, None)[None, :, None, None]          # (1,K,1,1,n,4)
@@ -137,18 +142,27 @@ def backward(gy, x, leaf, pos, w, depth, binary, need_gx, fold=None):
             bas = [(1 - a) * (1 - b), (1 - a) * b, a * (1 - b), a * b]
         blk = torch.stack([(g * bs).sum(dim=(0, 2, 3)) for bs in bas], dim=-1)   # (K, n, 4)
         gw[offs[lvl]: offs[lvl] + n * k * 4] = blk.permute(1, 0, 2).reshape(-1)
-        if binary and lvl == 0:
+        if binary and lvl == 0 and not want_gin:
             continue
         w0, w1, w2, w3 = (wl[..., e] for e in range(4))
-        ga = g * ((w2 - w0) * (1 - b) + (w3 - w1) * b)
-        gb = g * ((w1 - w0) * (1 - a) + (w3 - w2) * a)
+        af, bf = (a.float(), b.float()) if binary and lvl == 0 else (a, b)
+        ga = g * ((w2 - w0) * (1 - bf) + (w3 - w1) * bf)
+        gb = g * ((w1 - w0) * (1 - af) + (w3 - w2) * af)
+        if lvl == 0 and want_gin:
+            pv = pos.reshape(-1)
+            keep = pv >= 0
+            for j, gg in enumerate((ga, gb)):
+                src = gg.reshape(bsz, k, q * win, -1)[:, :, keep]
+                gin[:, j].index_add_(2, pv[keep].long(), src)
+            if binary or gx is None:
+                continue
         if lvl > 0:
             g = torch.stack([ga, gb], dim=-1).flatten(-2)
         elif gx is not None:
             ia, ib = idx[..., 0, :], idx[..., 1, :]                          # (K,Q,WIN,S)
             for gg, ii in ((ga, ia), (gb, ib)):
                 gx.index_add_(1, ii.reshape(-1), gg.reshape(bsz, -1))
-    return gx, gw
+    return (gx, gw, gin) if want_gin else (gx, gw)
 
 
 def backward_autograd(gy, x, leaf, pos, w, depth, binary, need_gx, fold=None):

@@ -28,6 +28,7 @@ class LogicDense(LogicBase):
     """
 
     _lut = None     # H027: backend state, set by torchlogix.backend.set_backend
+    _gate_probe = None   # opt-in (fused backend): a tensor whose gradient is the loss gradient of the two gate inputs
 
     def __init__(
         self,

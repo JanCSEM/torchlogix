@@ -140,9 +140,9 @@ def _inputs_at(a0, c0, w_ptr, k, K, lvl: tl.constexpr, S0: tl.constexpr,
 
 @triton.jit
 def _bwd_kernel(gy_ptr, x_ptr, leaf_ptr, pos_ptr, arg_ptr, w_ptr, gx_ptr, gw_ptr,
-                B, K, P, Q, Nsrc, leaf_t_ptr, thr_ptr, tstride,
+                B, K, P, Q, Nsrc, leaf_t_ptr, thr_ptr, tstride, gin_ptr,
                 D: tl.constexpr, WIN: tl.constexpr, BINARY: tl.constexpr,
-                NEED_GX: tl.constexpr, FOLD: tl.constexpr, BLOCK: tl.constexpr):
+                NEED_GX: tl.constexpr, FOLD: tl.constexpr, GIN: tl.constexpr, BLOCK: tl.constexpr):
     S0: tl.constexpr = 1 << (D - 1)
     k = tl.program_id(0)
     i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -164,6 +164,26 @@ def _bwd_kernel(gy_ptr, x_ptr, leaf_ptr, pos_ptr, arg_ptr, w_ptr, gx_ptr, gw_ptr
         nn = tl.arange(0, (S0 >> lvl))
         gp = gw_ptr + off + (nn * K + k) * 4
         if lvl == 0:
+            if GIN:
+                # gradient of the two inputs of every level-0 gate at the arg-max position, written into a
+                # zero-initialised (B, 2, K, P, S0) buffer (added, so windows that overlap sum)
+                gw0 = _lw(w_ptr, k, K, 0, S0, 0)
+                gw1 = _lw(w_ptr, k, K, 0, S0, 1)
+                gw2 = _lw(w_ptr, k, K, 0, S0, 2)
+                gw3 = _lw(w_ptr, k, K, 0, S0, 3)
+                if BINARY:
+                    fa = tl.where(a0 != 0, 1.0, 0.0)
+                    fc = tl.where(c0 != 0, 1.0, 0.0)
+                else:
+                    fa = a0
+                    fc = c0
+                ia = g * ((gw2 - gw0) * (1.0 - fc) + (gw3 - gw1) * fc)
+                ib = g * ((gw1 - gw0) * (1.0 - fa) + (gw3 - gw2) * fa)
+                fidx = tl.arange(0, S0)
+                gbase = (((b.to(tl.int64) * 2) * K + k) * P + p) * S0
+                gptr = gin_ptr + gbase[:, None] + fidx[None, :]
+                tl.atomic_add(gptr, ia, mask=ok[:, None])
+                tl.atomic_add(gptr + K * P * S0, ib, mask=ok[:, None])
             if BINARY:
                 pa = a0 != 0
                 pb = c0 != 0
@@ -238,7 +258,8 @@ def fwd(x, leaf, pos, w, depth, binary, out_dtype, need_arg, fold=None):
     return y, arg
 
 
-def bwd(gy, x, leaf, pos, arg, w, depth, binary, need_gx, fold=None):
+def bwd(gy, x, leaf, pos, arg, w, depth, binary, need_gx, fold=None, want_gin=False):
+    """Returns (gx or None, gw), plus gin (B, 2, K, P, S0) when `want_gin` (see `reference.backward`)."""
     b, nsrc = x.shape
     k, p = leaf.shape[0], leaf.shape[1]
     q, win = pos.shape
@@ -248,11 +269,13 @@ def bwd(gy, x, leaf, pos, arg, w, depth, binary, need_gx, fold=None):
     block = _block(depth)
     grid = _grid(k, b * q, block)
     lt, thr, ts = fold if fold is not None else (None, None, 0)
+    gin = torch.zeros(b, 2, k, p, 1 << (depth - 1), dtype=torch.float32, device=x.device) if want_gin else None
     _bwd_kernel[grid](gy.contiguous(), x, leaf, pos, arg, w, gx, gw, b, k, p, q, nsrc,
-                      lt, thr, ts,
+                      lt, thr, ts, gin,
                       D=depth, WIN=win, BINARY=binary, NEED_GX=need_gx and not binary,
-                      FOLD=fold is not None, BLOCK=block, enable_fp_fusion=False)
-    return (gx if need_gx and not binary else None), gw
+                      FOLD=fold is not None, GIN=want_gin, BLOCK=block, enable_fp_fusion=False)
+    out = ((gx if need_gx and not binary else None), gw)
+    return (*out, gin) if want_gin else out
 
 
 # ----------------------------------------------------------------------------------

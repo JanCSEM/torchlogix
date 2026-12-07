@@ -118,6 +118,71 @@ def tree(x: torch.Tensor, leaf, pos, w, depth: int, binary: bool, out_bf16: bool
 
 
 # ----------------------------------------------------------------------------------
+# Gate-input gradient: the same fused tree, with a probe input whose gradient is the gradient of the loss with
+# respect to the two inputs of every level-0 gate at every window position, shape (B, 2, K, P, S0): what the
+# gathered-input tensor of the unfused forward would receive, written without that tensor's forward. The probe
+# does not enter the forward; its values are never read, so a stride-0 view of one zero is enough.
+#
+#   tree_probe_fwd(x, leaf, pos, w, probe, depth, binary, out_bf16, need_arg) -> (y, arg)
+#   tree_probe_bwd(gy, x, leaf, pos, arg, w, depth, binary)                    -> (gw, gin)
+# ----------------------------------------------------------------------------------
+
+@torch.library.custom_op("torchlogix::tree_probe_fwd", mutates_args=())
+def tree_probe_fwd(x: torch.Tensor, leaf: torch.Tensor, pos: torch.Tensor, w: torch.Tensor,
+                   probe: torch.Tensor, depth: int, binary: bool, out_bf16: bool, need_arg: bool
+                   ) -> Tuple[torch.Tensor, torch.Tensor]:
+    return tree_fwd(x, leaf, pos, w, depth, binary, out_bf16, need_arg)
+
+
+@tree_probe_fwd.register_fake
+def _(x, leaf, pos, w, probe, depth, binary, out_bf16, need_arg):
+    b, k, (q, win) = x.shape[0], leaf.shape[0], pos.shape
+    y = x.new_empty((b, k, q), dtype=torch.bfloat16 if out_bf16 else torch.float32)
+    arg = x.new_empty((b, k, q) if (need_arg and win > 1) else (0,), dtype=torch.uint8)
+    return y, arg
+
+
+@torch.library.custom_op("torchlogix::tree_probe_bwd", mutates_args=())
+def tree_probe_bwd(gy: torch.Tensor, x: torch.Tensor, leaf: torch.Tensor, pos: torch.Tensor,
+                   arg: torch.Tensor, w: torch.Tensor, depth: int, binary: bool
+                   ) -> Tuple[torch.Tensor, torch.Tensor]:
+    impl = _impl(resolve_lang(x.device.type))
+    if impl is None:
+        _, gw, gin = reference.backward(gy, x, leaf, pos, w, depth, binary, False, want_gin=True)
+    else:
+        _, gw, gin = impl.bwd(gy, x, leaf, pos, arg, w, depth, binary, False, want_gin=True)
+    return gw, gin
+
+
+@tree_probe_bwd.register_fake
+def _(gy, x, leaf, pos, arg, w, depth, binary):
+    k, p = leaf.shape[0], leaf.shape[1]
+    return torch.empty_like(w), x.new_empty((x.shape[0], 2, k, p, 1 << (depth - 1)), dtype=torch.float32)
+
+
+def _probe_setup(ctx, inputs, output):
+    x, leaf, pos, w, probe, depth, binary, out_bf16, need_arg = inputs
+    _, arg = output
+    ctx.save_for_backward(x, leaf, pos, arg, w)
+    ctx.depth, ctx.binary = depth, binary
+
+
+def _probe_backward(ctx, gy, _garg):
+    x, leaf, pos, arg, w = ctx.saved_tensors
+    gw, gin = tree_probe_bwd(gy, x, leaf, pos, arg, w, ctx.depth, ctx.binary)
+    return None, None, None, gw, gin, None, None, None, None
+
+
+tree_probe_fwd.register_autograd(_probe_backward, setup_context=_probe_setup)
+
+
+def tree_probe(x: torch.Tensor, leaf, pos, w, probe, depth: int, binary: bool, out_bf16: bool) -> torch.Tensor:
+    """Run the fused tree op with a gate-input probe; returns y (B, K, Q). Needs a binary input (no x gradient)."""
+    y, _ = tree_probe_fwd(x, leaf, pos, w, probe, depth, binary, out_bf16, True)
+    return y
+
+
+# ----------------------------------------------------------------------------------
 # H030 fold: the first logic layer reads the RAW fp32 input and computes its leaf bits
 # (x[raw] > thr[t]) inside the tree kernel; no thermometer tensor is materialised.
 #
