@@ -16,7 +16,8 @@ def case(depth=3, k=3, p=8, q=4, win=2, b=5, seed=0, binary=False):
     _, total = level_offsets(depth, k)
     w = torch.rand(total, generator=g)
     nsrc = k * p * 2 * s0
-    leaf = torch.arange(nsrc, dtype=torch.int32).view(k, p, 2, s0)          # element ((k, p), j, s) read by one input only
+    # each gate input reads its own element ((k, p), j, s)
+    leaf = torch.arange(nsrc, dtype=torch.int32).view(k, p, 2, s0)
     pos = torch.arange(q * win, dtype=torch.int32).view(q, win) % p
     if win > 1:
         pos[-1, -1] = -1                                                   # a window slot past the edge
@@ -94,7 +95,27 @@ def test_triton_gin_equals_the_reference_on_a_gpu(depth, k, p, q, win, b):
     _, gw_r, gin_r = reference.backward(gy, x, leaf, pos, w, depth, True, False, want_gin=True)
     dev = "cuda"
     gw, gin = ops.tree_probe_bwd(gy.to(dev), x.to(dev), leaf.to(dev), pos.to(dev),
-                                 ops.tree_fwd(x.to(dev), leaf.to(dev), pos.to(dev), w.to(dev), depth, True, False, True)[1],
+                                 ops.tree_fwd(x.to(dev), leaf.to(dev), pos.to(dev), w.to(dev), depth, True, False,
+                                              True)[1],
                                  w.to(dev), depth, True)
     assert torch.allclose(gin.cpu(), gin_r, atol=1e-5, rtol=1e-4)
     assert torch.allclose(gw.cpu(), gw_r, atol=1e-3, rtol=1e-4)
+
+
+def test_probe_op_refuses_an_input_that_requires_grad():
+    x, leaf, pos, w, depth, s0, _ = case()
+    probe = torch.zeros(1).expand(x.shape[0], 2, leaf.shape[0], leaf.shape[1], s0).requires_grad_(True)
+    with pytest.raises(ValueError, match="require grad"):
+        ops.tree_probe(x.clone().requires_grad_(True), leaf, pos, w, probe, depth, False, False)
+
+
+def test_fold_with_a_gate_probe_layer_raises_at_setup():
+    from torchlogix.backend import set_backend
+    from torchlogix.layers import FixedBinarization, LogicConv2d, LogicDense
+
+    conv = LogicConv2d(in_dim=(1, 8), channels=2, num_kernels=2, tree_depth=2, receptive_field_size=(1, 3),
+                       parametrization="light")
+    conv.gate_probe_user = True
+    model = torch.nn.Sequential(FixedBinarization(thresholds=torch.tensor([[0.0, 1.0]])), conv)
+    with pytest.raises(ValueError, match="fused probe"):
+        set_backend(model, "fused", fold=True)

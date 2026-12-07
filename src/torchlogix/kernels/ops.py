@@ -177,7 +177,12 @@ tree_probe_fwd.register_autograd(_probe_backward, setup_context=_probe_setup)
 
 
 def tree_probe(x: torch.Tensor, leaf, pos, w, probe, depth: int, binary: bool, out_bf16: bool) -> torch.Tensor:
-    """Run the fused tree op with a gate-input probe; returns y (B, K, Q). Needs a binary input (no x gradient)."""
+    """Run the fused tree op with a gate-input probe; returns y (B, K, Q).
+
+    The probe op returns the gradient of the gate inputs, not of `x`: an `x` that requires grad is refused.
+    """
+    if x.requires_grad:
+        raise ValueError("tree_probe returns no gradient for x: x must not require grad")
     y, _ = tree_probe_fwd(x, leaf, pos, w, probe, depth, binary, out_bf16, True)
     return y
 

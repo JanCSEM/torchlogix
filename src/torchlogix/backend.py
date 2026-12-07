@@ -263,6 +263,9 @@ def set_backend(model, lut_backend="torch", lut_compile=False, eval_backend="tor
     if fold_requested(fold) and lut_backend == "fused" and not hasattr(model, "forward_all"):
         pairs, notes = _pair_folds(model)
         for b, conv in pairs:
+            if getattr(conv, "gate_probe_user", False):
+                raise ValueError("fold requested but the first layer learns its gate inputs through the fused probe, "
+                                 "which the folded kernel bypasses: set TORCHLOGIX_FOLD=0")
             object.__setattr__(b, "_fold_target", conv)
             conv._lut.fold, conv._lut.fold_src = True, b
         for m in layers:

@@ -194,6 +194,8 @@ def _fold_conv_forward(layer, x, handed):
 def conv_forward(layer, x):
     st = layer._lut
     handed = layer._fold_thr
+    if handed is not None and layer._gate_probe is not None:
+        raise ValueError("a layer with a gate-input probe cannot take the folded (raw) input: set TORCHLOGIX_FOLD=0")
     if handed is not None:                    # H030: the binarizer returned its raw input
         layer._fold_thr = None                # consumed: never reused by a later forward
         return _fold_conv_forward(layer, x, handed)

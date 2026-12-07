@@ -63,7 +63,7 @@ def test_init_gives_each_function_once_per_sixteen_gates():
 
 
 def test_raw_residual_probability_can_start_the_pass_through_function_at_a_chosen_probability():
-    """With residual_probability (R + 7) / (R + 15) the pass-through of Raw's residual init has probability R / (R + 15)."""
+    """With residual_probability (R + 7) / (R + 15), Raw's residual init passes A with probability R / (R + 15)."""
     r = 135.0
     p = RawLUTParametrization(2, weight_init="residual", residual_probability=(r + 7) / (r + 15))
     prob = torch.softmax(p.init_weights(3, "cpu"), -1)

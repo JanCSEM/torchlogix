@@ -72,7 +72,8 @@ class _LogicConvNd(LogicBase):
         connections_kwargs (dict): Additional keyword arguments for connections."""
 
     _lut = None     # H027: backend state, set by torchlogix.backend.set_backend
-    _gate_probe = None   # opt-in (fused backend): a tensor whose gradient is the loss gradient of the level-0 gate inputs
+    _gate_probe = None   # opt-in (fused backend): a tensor whose gradient is the gate-input loss gradient
+    gate_probe_user = False   # the layer sets `_gate_probe` (the folded kernel would bypass it)
     _fold_thr = None    # H030: (thresholds, jittered) handed by the FixedBinarization in front
     padding_mode = "zeros"   # H037: "zeros" | "replicate"
 
