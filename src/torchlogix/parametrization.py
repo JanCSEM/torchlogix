@@ -27,7 +27,8 @@ def setup_parametrization(parametrization: str, lut_rank: int, **parametrization
     param_dict = {
         "raw": RawLUTParametrization,
         "warp": WarpLUTParametrization,
-        "light": LightLUTParametrization
+        "light": LightLUTParametrization,
+        "fixed-op": FixedOpLUTParametrization,
     }
     if parametrization not in param_dict:
         raise ValueError(
@@ -612,3 +613,103 @@ class LightLUTParametrization(LUTParametrization):
         ids = (luts * ids.unsqueeze(0)).sum(dim=1)
 
         return luts, ids
+
+
+class FixedOpLUTParametrization(LUTParametrization):
+    """The 16 two-input Boolean functions held fixed: a gate's weight is the integer index of its function.
+
+    There is no trained LUT. The functions are in Petersen et al.'s order (as `RawLUTParametrization`: index 3 is the
+    pass-through of the first input a, 5 of b, 1 is AND, 6 XOR, 7 OR); the truth table of function i at address
+    2 * a + b is bit (3 - address) of i. The training forward is the exact multilinear relaxation of the function
+    (AND = ab, XOR = a + b - 2ab), which is the light basis weighted by the 0 / 1 table; on binary inputs, and in
+    eval, it is the Boolean function itself. Selecting between functions is the caller's business (a slot layer
+    mixes candidates with its own softmax); this class only evaluates one function per gate.
+    """
+
+    def __init__(
+        self,
+        lut_rank: int,
+        forward_sampling: str = "soft",
+        temperature: float = 1.0,
+        weight_init: str = "one-of-each",
+        residual_probability: float = 0.951,
+        materialize_basis: bool = False,
+        **kwargs,
+    ):
+        super().__init__(
+            lut_rank,
+            forward_sampling,
+            temperature,
+            weight_init,
+            residual_probability,
+            materialize_basis,
+            **kwargs,
+        )
+        if lut_rank != 2:
+            raise ValueError("Fixed-op parametrization currently only supports lut_rank=2")
+        if forward_sampling != "soft":
+            raise ValueError("Fixed-op parametrization has no sampling: forward_sampling must be 'soft'")
+        if weight_init != "one-of-each":
+            raise ValueError(f"Fixed-op weight_init must be 'one-of-each', got {weight_init!r}")
+        self.num_functions = 1 << self.lut_entries
+        bits = torch.arange(self.lut_entries - 1, -1, -1)
+        self.register_buffer(
+            "tables",
+            ((torch.arange(self.num_functions)[:, None] >> bits) & 1).to(torch.float32),
+            persistent=False,
+        )
+
+    @torch.compiler.disable
+    def init_weights(
+        self,
+        num_neurons: int,
+        device: str
+    ) -> torch.Tensor:
+        """Function indices 0, 1, ..., 15, 0, 1, ... over the gates (each function once per 16 gates)."""
+        return torch.arange(num_neurons, device=device) % self.num_functions
+
+    def table(self, weight: torch.Tensor) -> torch.Tensor:
+        """0 / 1 truth table of each gate's function, shape (*weight.shape, 4).
+
+        Args:
+            weight: Integer function index per gate.
+        """
+        return self.tables.to(weight.device)[weight]
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        training: bool,
+        contraction: str
+    ) -> torch.Tensor:
+        """Layer-agnostic forward pass: the light basis weighted by the gates' 0 / 1 tables.
+
+        Args:
+            x: Extracted inputs, shape (batch, lut_rank, ...)
+            weight: Integer function index per gate
+            training: Unused (the relaxation and the Boolean function are one formula)
+            contraction: Einsum pattern for combining the basis with the tables
+        """
+        w = self._sample_train(weight)
+        if w.ndim == 1:
+            w = w.unsqueeze(0)
+        return weighted_light_basis_sum(x, w, contraction, self.lut_rank)
+
+    def _sample_train(self, weights: torch.Tensor) -> torch.Tensor:
+        """The 0 / 1 tables (what the fused slot-mixture kernel takes as gate values)."""
+        return self.table(weights)
+
+    def _sample_eval(self, weights: torch.Tensor) -> torch.Tensor:
+        """The 0 / 1 tables."""
+        return self.table(weights)
+
+    def logits(self, weight: torch.Tensor) -> torch.Tensor:
+        """Light-parametrization logits (+1 / -1) whose threshold at 0 is each gate's table."""
+        return self.table(weight) * 2.0 - 1.0
+
+    def get_luts(self, weight: torch.Tensor) -> torch.Tensor:
+        return self.table(weight).bool()
+
+    def get_luts_and_ids(self, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.get_luts(weight), weight

@@ -230,7 +230,8 @@ def set_backend(model, lut_backend="torch", lut_compile=False, eval_backend="tor
     layers = logic_layers(model)
     if not default:
         for m in layers:
-            _validate(m, lut_backend)
+            if not getattr(m, "backend_exempt", False):
+                _validate(m, lut_backend)
         if any(isinstance(m, LogicConv3d) for m in model.modules()):
             raise ValueError("lut backends do not support LogicConv3d (thermo3d)")
         if not layers:
@@ -243,6 +244,9 @@ def set_backend(model, lut_backend="torch", lut_compile=False, eval_backend="tor
         pool._lut_req = lut_backend if eval_backend == "torch" else f"{lut_backend}+{eval_backend}"
         pool._lut_ran = None
     for i, m in enumerate(layers):
+        if getattr(m, "backend_exempt", False):      # opt-in: the layer stays on its own torch forward
+            m._lut = None
+            continue
         m._lut = LutState(backend=lut_backend, compile=lut_compile, eval_backend=eval_backend,
                           bf16=(precision == "bf16"), head=(i == len(layers) - 1),
                           binary_input=(m is first and not isinstance(m, LogicConv3d)))
