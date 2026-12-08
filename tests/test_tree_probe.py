@@ -94,19 +94,36 @@ def test_triton_gin_equals_the_reference_on_a_gpu(depth, k, p, q, win, b):
     gy = torch.randn(b, k, q, generator=g)
     _, gw_r, gin_r = reference.backward(gy, x, leaf, pos, w, depth, True, False, want_gin=True)
     dev = "cuda"
-    gw, gin = ops.tree_probe_bwd(gy.to(dev), x.to(dev), leaf.to(dev), pos.to(dev),
-                                 ops.tree_fwd(x.to(dev), leaf.to(dev), pos.to(dev), w.to(dev), depth, True, False,
-                                              True)[1],
-                                 w.to(dev), depth, True)
+    _, gw, gin = ops.tree_probe_bwd(gy.to(dev), x.to(dev), leaf.to(dev), pos.to(dev),
+                                    ops.tree_fwd(x.to(dev), leaf.to(dev), pos.to(dev), w.to(dev), depth, True, False,
+                                                 True)[1],
+                                    w.to(dev), depth, True, False)
     assert torch.allclose(gin.cpu(), gin_r, atol=1e-5, rtol=1e-4)
     assert torch.allclose(gw.cpu(), gw_r, atol=1e-3, rtol=1e-4)
 
 
-def test_probe_op_refuses_an_input_that_requires_grad():
+@pytest.mark.parametrize("depth,win", [(1, 1), (3, 2), (4, 2)])
+def test_probe_op_input_gradient_is_bitwise_the_plain_ops(depth, win):
+    x, leaf, pos, w, depth, s0, _ = case(depth=depth, win=win)
+    probe = torch.zeros(1).expand(x.shape[0], 2, leaf.shape[0], leaf.shape[1], s0).requires_grad_(True)
+    xs = [x.clone().requires_grad_(True) for _ in range(2)]
+    ws = [w.clone().requires_grad_(True) for _ in range(2)]
+    y1 = ops.tree_probe(xs[0], leaf, pos, ws[0], probe, depth, False, False)
+    y2 = ops.tree(xs[1], leaf, pos, ws[1], depth, False, False)
+    gy = torch.linspace(-1, 1, y1.numel()).view_as(y1)
+    (y1 * gy).sum().backward()
+    (y2 * gy).sum().backward()
+    assert torch.equal(y1, y2) and torch.equal(xs[0].grad, xs[1].grad) and torch.equal(ws[0].grad, ws[1].grad)
+    assert xs[0].grad.abs().sum() > 0 and probe.grad.abs().sum() > 0
+
+
+def test_probe_op_without_input_gradient_returns_none_for_x():
     x, leaf, pos, w, depth, s0, _ = case()
     probe = torch.zeros(1).expand(x.shape[0], 2, leaf.shape[0], leaf.shape[1], s0).requires_grad_(True)
-    with pytest.raises(ValueError, match="require grad"):
-        ops.tree_probe(x.clone().requires_grad_(True), leaf, pos, w, probe, depth, False, False)
+    ww = w.clone().requires_grad_(True)
+    y = ops.tree_probe(x, leaf, pos, ww, probe, depth, False, False)
+    y.sum().backward()
+    assert ww.grad is not None and probe.grad is not None
 
 
 def test_fold_with_a_gate_probe_layer_raises_at_setup():

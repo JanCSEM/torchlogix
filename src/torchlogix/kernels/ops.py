@@ -121,10 +121,11 @@ def tree(x: torch.Tensor, leaf, pos, w, depth: int, binary: bool, out_bf16: bool
 # Gate-input gradient: the same fused tree, with a probe input whose gradient is the gradient of the loss with
 # respect to the two inputs of every level-0 gate at every window position, shape (B, 2, K, P, S0): what the
 # gathered-input tensor of the unfused forward would receive, written without that tensor's forward. The probe
-# does not enter the forward; its values are never read, so a stride-0 view of one zero is enough.
+# does not enter the forward; its values are never read, so a stride-0 view of one zero is enough. An `x` that
+# requires grad also receives its gradient, the one `tree_fwd` gives it (the same kernel call).
 #
 #   tree_probe_fwd(x, leaf, pos, w, probe, depth, binary, out_bf16, need_arg) -> (y, arg)
-#   tree_probe_bwd(gy, x, leaf, pos, arg, w, depth, binary)                    -> (gw, gin)
+#   tree_probe_bwd(gy, x, leaf, pos, arg, w, depth, binary, need_gx)           -> (gx, gw, gin)
 # ----------------------------------------------------------------------------------
 
 @torch.library.custom_op("torchlogix::tree_probe_fwd", mutates_args=())
@@ -144,20 +145,24 @@ def _(x, leaf, pos, w, probe, depth, binary, out_bf16, need_arg):
 
 @torch.library.custom_op("torchlogix::tree_probe_bwd", mutates_args=())
 def tree_probe_bwd(gy: torch.Tensor, x: torch.Tensor, leaf: torch.Tensor, pos: torch.Tensor,
-                   arg: torch.Tensor, w: torch.Tensor, depth: int, binary: bool
-                   ) -> Tuple[torch.Tensor, torch.Tensor]:
+                   arg: torch.Tensor, w: torch.Tensor, depth: int, binary: bool, need_gx: bool
+                   ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_gx = bool(need_gx and not binary)
     impl = _impl(resolve_lang(x.device.type))
     if impl is None:
-        _, gw, gin = reference.backward(gy, x, leaf, pos, w, depth, binary, False, want_gin=True)
+        gx, gw, gin = reference.backward(gy, x, leaf, pos, w, depth, binary, need_gx, want_gin=True)
     else:
-        _, gw, gin = impl.bwd(gy, x, leaf, pos, arg, w, depth, binary, False, want_gin=True)
-    return gw, gin
+        gx, gw, gin = impl.bwd(gy, x, leaf, pos, arg, w, depth, binary, need_gx, want_gin=True)
+    if gx is None:
+        gx = gw.new_empty(0)
+    return gx, gw, gin
 
 
 @tree_probe_bwd.register_fake
-def _(gy, x, leaf, pos, arg, w, depth, binary):
+def _(gy, x, leaf, pos, arg, w, depth, binary, need_gx):
     k, p = leaf.shape[0], leaf.shape[1]
-    return torch.empty_like(w), x.new_empty((x.shape[0], 2, k, p, 1 << (depth - 1)), dtype=torch.float32)
+    gx = x.new_empty(x.shape if (need_gx and not binary) else (0,), dtype=torch.float32)
+    return gx, torch.empty_like(w), x.new_empty((x.shape[0], 2, k, p, 1 << (depth - 1)), dtype=torch.float32)
 
 
 def _probe_setup(ctx, inputs, output):
@@ -169,8 +174,10 @@ def _probe_setup(ctx, inputs, output):
 
 def _probe_backward(ctx, gy, _garg):
     x, leaf, pos, arg, w = ctx.saved_tensors
-    gw, gin = tree_probe_bwd(gy, x, leaf, pos, arg, w, ctx.depth, ctx.binary)
-    return None, None, None, gw, gin, None, None, None, None
+    need_gx = bool(ctx.needs_input_grad[0])
+    gx, gw, gin = tree_probe_bwd(gy, x, leaf, pos, arg, w, ctx.depth, ctx.binary, need_gx)
+    gx = gx.to(x.dtype) if need_gx else None
+    return gx, None, None, gw, gin, None, None, None, None
 
 
 tree_probe_fwd.register_autograd(_probe_backward, setup_context=_probe_setup)
@@ -179,10 +186,8 @@ tree_probe_fwd.register_autograd(_probe_backward, setup_context=_probe_setup)
 def tree_probe(x: torch.Tensor, leaf, pos, w, probe, depth: int, binary: bool, out_bf16: bool) -> torch.Tensor:
     """Run the fused tree op with a gate-input probe; returns y (B, K, Q).
 
-    The probe op returns the gradient of the gate inputs, not of `x`: an `x` that requires grad is refused.
+    The probe's gradient is the gradient of the gate inputs; an `x` that requires grad gets its own gradient as well.
     """
-    if x.requires_grad:
-        raise ValueError("tree_probe returns no gradient for x: x must not require grad")
     y, _ = tree_probe_fwd(x, leaf, pos, w, probe, depth, binary, out_bf16, True)
     return y
 
