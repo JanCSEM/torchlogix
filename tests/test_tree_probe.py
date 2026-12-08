@@ -142,9 +142,11 @@ def test_fold_with_a_gate_probe_layer_raises_at_setup():
 @pytest.mark.parametrize("depth,k,p,q,win,b,binary",
                          [(1, 8, 40, 40, 1, 64, False), (3, 24, 64, 20, 2, 16, False), (3, 96, 701, 351, 2, 32, False),
                           (4, 8, 40, 40, 1, 64, False), (3, 24, 64, 20, 2, 16, True)])
-def test_probe_op_input_gradient_is_bitwise_the_plain_ops_on_a_gpu(depth, k, p, q, win, b, binary):
-    """Output, input gradient and weight gradient of the probe op equal those of the plain op bit for bit (the
-    Triton kernel; depth 1 with one window position is the dense layer, win 2 the conv layer's pooled window)."""
+def test_probe_op_gradients_equal_the_plain_ops_on_a_gpu(depth, k, p, q, win, b, binary):
+    """The probe op's output is the plain op's bit for bit, and so are its weight gradient (binary input) and the
+    plain op's own gradients up to the float summation order of the kernel's atomic adds (float input): two runs of
+    the plain op differ from each other by that much (about 1e-7 of the largest entry), so the float gradients are
+    compared at 1e-5 of it. Depth 1 with one window position is the dense layer, win 2 the conv layer's window."""
     g = torch.Generator().manual_seed(2)
     s0 = 1 << (depth - 1)
     _, total = level_offsets(depth, k)
@@ -163,7 +165,10 @@ def test_probe_op_input_gradient_is_bitwise_the_plain_ops_on_a_gpu(depth, k, p, 
     y2 = ops.tree(xs[1], leaf, pos, ws[1], depth, binary, False)
     (y1 * gy).sum().backward()
     (y2 * gy).sum().backward()
-    assert torch.equal(y1, y2) and torch.equal(ws[0].grad, ws[1].grad)
-    if not binary:
-        assert torch.equal(xs[0].grad, xs[1].grad) and xs[0].grad.abs().sum() > 0
+    assert torch.equal(y1, y2)
+    if binary:
+        assert torch.equal(ws[0].grad, ws[1].grad)
+    else:
+        for a, b_ in ((xs[0].grad, xs[1].grad), (ws[0].grad, ws[1].grad)):
+            assert b_.abs().sum() > 0 and (a - b_).abs().max() <= 1e-5 * b_.abs().max()
     assert probe.grad.abs().sum() > 0
