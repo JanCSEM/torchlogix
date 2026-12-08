@@ -136,3 +136,34 @@ def test_fold_with_a_gate_probe_layer_raises_at_setup():
     model = torch.nn.Sequential(FixedBinarization(thresholds=torch.tensor([[0.0, 1.0]])), conv)
     with pytest.raises(ValueError, match="fused probe"):
         set_backend(model, "fused", fold=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("depth,k,p,q,win,b,binary",
+                         [(1, 8, 40, 40, 1, 64, False), (3, 24, 64, 20, 2, 16, False), (3, 96, 701, 351, 2, 32, False),
+                          (4, 8, 40, 40, 1, 64, False), (3, 24, 64, 20, 2, 16, True)])
+def test_probe_op_input_gradient_is_bitwise_the_plain_ops_on_a_gpu(depth, k, p, q, win, b, binary):
+    """Output, input gradient and weight gradient of the probe op equal those of the plain op bit for bit (the
+    Triton kernel; depth 1 with one window position is the dense layer, win 2 the conv layer's pooled window)."""
+    g = torch.Generator().manual_seed(2)
+    s0 = 1 << (depth - 1)
+    _, total = level_offsets(depth, k)
+    dev = "cuda"
+    leaf = torch.randint(0, 5000, (k, p, 2, s0), generator=g, dtype=torch.int32).to(dev)
+    pos = (torch.arange(q * win, dtype=torch.int32) % p).view(q, win).to(dev)
+    wt = torch.rand(total, generator=g).to(dev)
+    x = torch.rand(b, 5000, generator=g)
+    x = (x > 0.5).to(torch.uint8) if binary else x
+    x = x.to(dev)
+    gy = torch.randn(b, k, q, generator=g).to(dev)
+    probe = torch.zeros(1, device=dev).expand(b, 2, k, p, s0).requires_grad_(True)
+    ws = [wt.clone().requires_grad_(True) for _ in range(2)]
+    xs = [x.clone() if binary else x.clone().requires_grad_(True) for _ in range(2)]
+    y1 = ops.tree_probe(xs[0], leaf, pos, ws[0], probe, depth, binary, False)
+    y2 = ops.tree(xs[1], leaf, pos, ws[1], depth, binary, False)
+    (y1 * gy).sum().backward()
+    (y2 * gy).sum().backward()
+    assert torch.equal(y1, y2) and torch.equal(ws[0].grad, ws[1].grad)
+    if not binary:
+        assert torch.equal(xs[0].grad, xs[1].grad) and xs[0].grad.abs().sum() > 0
+    assert probe.grad.abs().sum() > 0
