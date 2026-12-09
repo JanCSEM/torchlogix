@@ -18,7 +18,7 @@ def sample_levels(layer):
     them: sigma(W) (train) / (W > 0) (eval) for `light`, the probability-weighted (train) or
     argmax (eval) function table for `raw`. Each entry is (S_l, K, 4)."""
     p = layer.parametrization
-    return [p.table_entries(w, layer.training) for w in layer.tree_weights]
+    return p.table_entries_levels(list(layer.tree_weights), layer.training)
 
 
 class _BitSelect(torch.autograd.Function):

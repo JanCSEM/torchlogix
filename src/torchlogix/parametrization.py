@@ -219,6 +219,7 @@ class RawLUTParametrization(LUTParametrization):
             raise ValueError("Raw parametrization currently only supports lut_rank=2")
         # Number of possible Boolean functions (not just truth table entries)
         self.num_functions = 1 << self.lut_entries
+        self._tables = {}      # device -> (16, 4) function truth tables
 
     @torch.compiler.disable
     def init_weights(
@@ -329,9 +330,12 @@ class RawLUTParametrization(LUTParametrization):
     def _function_tables(self, device) -> torch.Tensor:
         """The 16 Boolean functions' truth tables, shape (16, 4), in the table-entry
         (address = 2 * A + B) order of `get_luts`."""
-        ids = torch.arange(self.num_functions, device=device)
-        shifts = torch.arange(self.lut_entries, device=device)
-        return ((ids.unsqueeze(-1) >> shifts) & 1).flip(-1).to(torch.float32)
+        key = str(device)
+        if key not in self._tables:
+            ids = torch.arange(self.num_functions, device=device)
+            shifts = torch.arange(self.lut_entries, device=device)
+            self._tables[key] = ((ids.unsqueeze(-1) >> shifts) & 1).flip(-1).to(torch.float32)
+        return self._tables[key]
 
     def table_entries(self, weights: torch.Tensor, training: bool) -> torch.Tensor:
         """The four table entries per LUT that the fused, lookup and packed kernels consume.
@@ -347,6 +351,22 @@ class RawLUTParametrization(LUTParametrization):
         if training:
             return self._sample_train(weights) @ tables
         return tables[weights.argmax(-1)]
+
+    def table_entries_levels(self, weights: list[torch.Tensor], training: bool) -> list[torch.Tensor]:
+        """`table_entries` of several (..., 16) logit tensors in one softmax and one matrix product.
+
+        weights: logit tensors (the tree levels of a conv layer)
+        training: train-mode (soft) or eval-mode (hard) entries
+        """
+        if len(weights) == 1:
+            return [self.table_entries(weights[0], training)]
+        entries = self.table_entries(torch.cat([w.reshape(-1, self.num_functions) for w in weights]), training)
+        out, start = [], 0
+        for w in weights:
+            n = w.numel() // self.num_functions
+            out.append(entries[start:start + n].reshape(*w.shape[:-1], self.lut_entries))
+            start += n
+        return out
 
     def hard_table(self, weights: torch.Tensor) -> torch.Tensor:
         """Boolean (..., 4) truth table of the most probable function (ties: lowest index)."""
@@ -647,6 +667,14 @@ class LightLUTParametrization(LUTParametrization):
         training: sigmoid entries (train mode) or thresholded entries (eval mode)
         """
         return self._sample_train(weights) if training else self._sample_eval(weights)
+
+    def table_entries_levels(self, weights: list[torch.Tensor], training: bool) -> list[torch.Tensor]:
+        """`table_entries` of several (..., 4) logit tensors.
+
+        weights: logit tensors (the tree levels of a conv layer)
+        training: train-mode or eval-mode entries
+        """
+        return [self.table_entries(w, training) for w in weights]
 
     def hard_table(self, weights: torch.Tensor) -> torch.Tensor:
         """Boolean (..., 4) truth table of the committed LUT."""
