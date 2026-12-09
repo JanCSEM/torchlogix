@@ -66,6 +66,7 @@ class LUTParametrization(torch.nn.Module, ABC):
         materialize_basis: bool = False,
         residual_frac: float = 0.95,
         residual_logit: float = 4.0,
+        residual_offset: float = 3.0,
     ):
         """Initialize parametrization.
 
@@ -82,6 +83,11 @@ class LUTParametrization(torch.nn.Module, ABC):
             materialize_basis: Whether to materialize the 2^lut_rank-dimensional basis
                 and calculate the sum via the scalar product with weights (strongly discouraged).
                 If False, the weighted sum is calculated in-place, saving memory.
+            residual_frac: Share of gates that start as the wire (weight_init="residual-frac").
+            residual_logit: |logit| of every entry (weight_init="residual-frac").
+            residual_offset: Mean |logit| of the wire entries (weight_init="residual", light
+                parametrization only): the lower half of a table starts at -offset, the upper
+                half at +offset, before the N(0, 1) noise.
         """
         super().__init__()
         self.lut_rank = lut_rank
@@ -99,6 +105,7 @@ class LUTParametrization(torch.nn.Module, ABC):
         # and non-wires get the SAME magnitude, so no entry starts undecided.
         self.residual_frac = float(residual_frac)
         self.residual_logit = float(residual_logit)
+        self.residual_offset = float(residual_offset)
         self.temperature = temperature
         self.weight_init = weight_init
         self.residual_probability = residual_probability
@@ -205,6 +212,9 @@ class RawLUTParametrization(LUTParametrization):
             materialize_basis,
             **kwargs,
         )
+        if self.residual_offset != 3.0:
+            raise ValueError(f"residual_offset is read by the light parametrization only, got "
+                             f"{self.residual_offset} for {type(self).__name__}")
         if lut_rank != 2:
             raise ValueError("Raw parametrization currently only supports lut_rank=2")
         # Number of possible Boolean functions (not just truth table entries)
@@ -347,6 +357,9 @@ class WarpLUTParametrization(LUTParametrization):
             materialize_basis,
             **kwargs,
         )
+        if self.residual_offset != 3.0:
+            raise ValueError(f"residual_offset is read by the light parametrization only, got "
+                             f"{self.residual_offset} for {type(self).__name__}")
         if lut_rank not in [1, 2, 4, 6]:
             raise ValueError(
                 f"Hard-coded Walsh basis only supports lut_rank in [1, 2, 4, 6], got {lut_rank}"
@@ -511,8 +524,8 @@ class LightLUTParametrization(LUTParametrization):
         lut_entries = 1 << self.lut_rank
         if self.weight_init == "residual":
             weights = torch.randn(num_neurons, lut_entries, device=device)
-            weights[:, :lut_entries // 2] -= 3
-            weights[:, lut_entries // 2:] += 3
+            weights[:, :lut_entries // 2] -= self.residual_offset
+            weights[:, lut_entries // 2:] += self.residual_offset
             return weights
         elif self.weight_init == "residual-frac":
             # `residual_frac` of gates start as the pass-through wire; the rest as a
