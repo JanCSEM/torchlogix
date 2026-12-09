@@ -326,6 +326,32 @@ class RawLUTParametrization(LUTParametrization):
         luts = ((ids.unsqueeze(-1) >> torch.arange(self.lut_entries, device=ids.device)) & 1).flip(1)
         return luts, ids
 
+    def _function_tables(self, device) -> torch.Tensor:
+        """The 16 Boolean functions' truth tables, shape (16, 4), in the table-entry
+        (address = 2 * A + B) order of `get_luts`."""
+        ids = torch.arange(self.num_functions, device=device)
+        shifts = torch.arange(self.lut_entries, device=device)
+        return ((ids.unsqueeze(-1) >> shifts) & 1).flip(-1).to(torch.float32)
+
+    def table_entries(self, weights: torch.Tensor, training: bool) -> torch.Tensor:
+        """The four table entries per LUT that the fused, lookup and packed kernels consume.
+
+        Training: the probability-weighted mixture of the 16 functions' tables, entry
+        c_ij = sum_g softmax(z)_g * g(i, j) (the multilinear extension of the mixture, so
+        the kernel's output equals the reference raw forward). Eval: the argmax function's table.
+
+        weights: (..., 16) gate logits
+        training: train-mode (soft) or eval-mode (hard) entries
+        """
+        tables = self._function_tables(weights.device)
+        if training:
+            return self._sample_train(weights) @ tables
+        return tables[weights.argmax(-1)]
+
+    def hard_table(self, weights: torch.Tensor) -> torch.Tensor:
+        """Boolean (..., 4) truth table of the most probable function (ties: lowest index)."""
+        return self._function_tables(weights.device)[weights.argmax(-1)] > 0
+
 
 class WarpLUTParametrization(LUTParametrization):
     """Walsh-Hadamard parametrization using basis coefficients.
@@ -613,6 +639,18 @@ class LightLUTParametrization(LUTParametrization):
     def _sample_eval(self, weights: torch.Tensor) -> torch.Tensor:
         """Threshold at 0 for discrete output."""
         return (weights > 0).to(dtype=torch.float32)
+
+    def table_entries(self, weights: torch.Tensor, training: bool) -> torch.Tensor:
+        """The four table entries per LUT that the fused, lookup and packed kernels consume.
+
+        weights: (..., 4) entry logits
+        training: sigmoid entries (train mode) or thresholded entries (eval mode)
+        """
+        return self._sample_train(weights) if training else self._sample_eval(weights)
+
+    def hard_table(self, weights: torch.Tensor) -> torch.Tensor:
+        """Boolean (..., 4) truth table of the committed LUT."""
+        return weights > 0
 
     def get_luts(self, weight: torch.Tensor) -> torch.Tensor:
         luts = weight > 0

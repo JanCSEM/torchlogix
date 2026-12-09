@@ -14,11 +14,11 @@ import torch
 
 
 def sample_levels(layer):
-    """sigma(W) (train) / (W > 0) (eval) of every tree level, exactly as the layer's
-    parametrization computes it. Each entry is (S_l, K, 4)."""
+    """The table entries of every tree level, exactly as the layer's parametrization computes
+    them: sigma(W) (train) / (W > 0) (eval) for `light`, the probability-weighted (train) or
+    argmax (eval) function table for `raw`. Each entry is (S_l, K, 4)."""
     p = layer.parametrization
-    fn = p._sample_train if layer.training else p._sample_eval
-    return [fn(w) for w in layer.tree_weights]
+    return [p.table_entries(w, layer.training) for w in layer.tree_weights]
 
 
 class _BitSelect(torch.autograd.Function):
@@ -114,5 +114,4 @@ def dense_forward(layer, x):
 
 
 def sample_levels_dense(layer):
-    p = layer.parametrization
-    return (p._sample_train if layer.training else p._sample_eval)(layer.weight)
+    return layer.parametrization.table_entries(layer.weight, layer.training)

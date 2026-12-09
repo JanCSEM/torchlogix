@@ -38,8 +38,8 @@ def gate(a, b, m):
     return (m[0] & na & nb) | (m[1] & na & b) | (m[2] & a & nb) | (m[3] & a & b)
 
 
-def _masks(w):                                    # w (..., 4) raw logits -> 4 x (...)
-    h = (w > 0).to(torch.int64)
+def _masks(p, w):                    # w (..., 4) light logits / (..., 16) raw logits -> 4 x (...)
+    h = p.hard_table(w).to(torch.int64)
     return [-h[..., e] for e in range(4)]
 
 
@@ -57,11 +57,11 @@ def conv_forward(layer, x, pool=None):
     b = x.shape[0]
     xp = layer._pad(pack(x))                                      # (Bw, C, Hp, Wp)
     g = layer.connections(xp, 0)                                  # (Bw, 2, K, P, S)
-    m = [mm.t()[None, :, None, :] for mm in _masks(layer.tree_weights[0])]   # (1,K,1,S)
+    m = [mm.t()[None, :, None, :] for mm in _masks(layer.parametrization, layer.tree_weights[0])]   # (1,K,1,S)
     out = gate(g[:, 0], g[:, 1], m)
     for level in range(1, layer.tree_depth):
         v = out.unflatten(-1, (out.shape[-1] // 2, 2))
-        m = [mm.t()[None, :, None, :] for mm in _masks(layer.tree_weights[level])]
+        m = [mm.t()[None, :, None, :] for mm in _masks(layer.parametrization, layer.tree_weights[level])]
         out = gate(v[..., 0], v[..., 1], m)
     out = out[..., 0]                                             # (Bw, K, P)
     ho, wo = layer.kernel_positions
@@ -86,5 +86,5 @@ def dense_forward(layer, x):
     x = x.reshape(-1, layer.in_dim)
     b = x.shape[0]
     g = layer.connections(pack(x))                                # (Bw, 2, out)
-    out = gate(g[:, 0], g[:, 1], _masks(layer.weight))
+    out = gate(g[:, 0], g[:, 1], _masks(layer.parametrization, layer.weight))
     return unpack(out, b).view(*lead, layer.out_dim)

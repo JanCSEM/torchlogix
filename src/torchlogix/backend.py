@@ -21,7 +21,7 @@ from .layers.conv import LogicConv2d, LogicConv3d
 from .layers.dense import LogicDense
 from .layers.pool import OrPooling2d
 from .connections import FixedConvConnections, FixedDenseConnections
-from .parametrization import LightLUTParametrization
+from .parametrization import LightLUTParametrization, RawLUTParametrization
 
 LUT_BACKENDS = ("torch", "lookup", "fused")
 EVAL_BACKENDS = ("torch", "packed")
@@ -75,8 +75,8 @@ def logic_layers(model):
 def _validate(m, lut_backend):
     if isinstance(m, LogicConv3d):
         raise ValueError("lut backends do not support LogicConv3d (thermo3d)")
-    if not isinstance(m.parametrization, LightLUTParametrization):
-        raise ValueError(f"lut backends need parametrization='light', got "
+    if not isinstance(m.parametrization, (LightLUTParametrization, RawLUTParametrization)):
+        raise ValueError(f"lut backends need parametrization='light' or 'raw', got "
                          f"{type(m.parametrization).__name__}")
     p = m.parametrization
     # H038: lut_backend="torch" trains through the reference forward, which implements every
