@@ -74,11 +74,11 @@ def test_raw_residual_probability_can_start_the_pass_through_function_at_a_chose
 def test_backend_exempt_layer_stays_on_its_torch_forward_under_a_fused_backend():
     from torchlogix.backend import set_backend
     plain = LogicDense(8, 6, parametrization="light")
-    raw = LogicDense(6, 4, parametrization="raw")
-    seq = torch.nn.Sequential(plain, raw)
+    warp = LogicDense(6, 4, parametrization="warp")
+    seq = torch.nn.Sequential(plain, warp)
     with pytest.raises(ValueError, match="light"):
         set_backend(seq, "lookup")
-    raw.backend_exempt = True
+    warp.backend_exempt = True
     set_backend(seq, "lookup")
-    assert raw._lut is None and plain._lut is not None
+    assert warp._lut is None and plain._lut is not None
     assert seq(torch.rand(3, 8).round()).shape == (3, 4)
