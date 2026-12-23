@@ -278,7 +278,6 @@ def slot_forward_pool(x, leaf, pos, w, pr, s, binary):
     s: (N,) weight of the maximum per channel
     The other arguments are those of `slot_forward`.
     """
-    k, n = pr.shape
     q, win = pos.shape
     mix = slot_mixture(x, leaf, pos, w, pr, binary)
     sw = s[None, :, None]
@@ -299,15 +298,12 @@ def slot_backward_pool(gy, x, leaf, pos, w, pr, s, binary, need_gx):
     _, arg = slot_forward_pool(x, leaf, pos, w, pr, s, binary)
     sw = s[None, :, None]
     sel = arg.long() if win > 1 else torch.zeros(2, bsz, n, q, dtype=torch.long)
-    parts, mixes = [], []
+    parts, mixes, oks = [], [], []
     for sel_j, scale in ((sel[0], sw), (sel[1], 1 - sw)):
         p = pos.long()[torch.arange(q)[None, None, :], sel_j]
-        ok = (p >= 0).float()
-        got = _slot_grads(gy.float() * ok * scale, p.clamp(min=0), x, leaf, w, pr, binary, need_gx)
-        parts.append(got)
-        mixes.append(got[3])
-    ok_hi = (pos.long()[torch.arange(q)[None, None, :], sel[0]] >= 0).float()
-    ok_lo = (pos.long()[torch.arange(q)[None, None, :], sel[1]] >= 0).float()
-    gs = (gy.float() * (mixes[0] * ok_hi - mixes[1] * ok_lo)).sum(dim=(0, 2))
+        oks.append((p >= 0).float())
+        parts.append(_slot_grads(gy.float() * oks[-1] * scale, p.clamp(min=0), x, leaf, w, pr, binary, need_gx))
+        mixes.append(parts[-1][3])
+    gs = (gy.float() * (mixes[0] * oks[0] - mixes[1] * oks[1])).sum(dim=(0, 2))
     gx = parts[0][0] if parts[0][0] is None else parts[0][0] + parts[1][0]
     return gx, parts[0][1] + parts[1][1], parts[0][2] + parts[1][2], gs
