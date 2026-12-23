@@ -176,6 +176,8 @@ def _fold_conv_forward(layer, x, handed):
         raise TypeError(f"fold: thresholds must be fp32, got {thr.dtype}")
     _mark(layer, "fused", ops.resolve_lang(x.device.type))
     st.fold_ran = True
+    if fuses_pool(layer) and getattr(st.fused_pool, "learned", False):
+        raise ValueError("the folded first layer does not support a learned OR / AND pool after it: set TORCHLOGIX_FOLD=0")
     plan = _get_plan(layer, x.device)
     fp = _fold_plan(layer, plan, x.shape[1:], jittered, thr)
     xin = x.reshape(x.shape[0], -1)
@@ -213,9 +215,12 @@ def conv_forward(layer, x):
         out = lookup.conv_forward(layer, x)
         if fuses_pool(layer):
             p = st.fused_pool
-            out = torch.nn.functional.max_pool2d(
-                out.float(), kernel_size=p.kernel_size, stride=p.stride, padding=p.padding,
-                ceil_mode=p.ceil_mode)
+            if getattr(p, "learned", False):
+                out = p.torch_pool(out.float(), not layer.training or p.is_frozen())
+            else:
+                out = torch.nn.functional.max_pool2d(
+                    out.float(), kernel_size=p.kernel_size, stride=p.stride, padding=p.padding,
+                    ceil_mode=p.ceil_mode)
         return out.to(torch.bfloat16) if _out_dtype(st) else out
     # fused
     _mark(layer, "fused", ops.resolve_lang(x.device.type))
@@ -223,14 +228,21 @@ def conv_forward(layer, x):
     xin = _to_kernel_input(st, layer._pad(x))
     w = torch.cat([s.reshape(-1) for s in lookup.sample_levels(layer)])
     pooled = fuses_pool(layer)
-    pos, (hq, wq) = (plan["pool_pos"], plan["pool_hw"]) if pooled else \
+    learned = pooled and getattr(st.fused_pool, "learned", False)
+    hard_pool = learned and (not layer.training or st.fused_pool.is_frozen())
+    soft_pool = learned and not hard_pool       # the soft mixture of max and min: torch, on the unpooled kernel output
+    pos, (hq, wq) = (plan["pool_pos"], plan["pool_hw"]) if pooled and not soft_pool else \
         (plan["id_pos"], plan["hw"])
     probe = layer._gate_probe if layer.training and torch.is_grad_enabled() else None
     if probe is not None:      # opt-in: the loss gradient of the level-0 gate inputs, as the probe's gradient
         y = ops.tree_probe(xin, plan["leaf"], pos, w, probe, layer.tree_depth, st.binary_input, _out_dtype(st))
+    elif hard_pool:
+        y = ops.tree_andpool(xin, plan["leaf"], pos, w, st.fused_pool.and_channels(), layer.tree_depth,
+                             st.binary_input, _out_dtype(st))
     else:
         y = ops.tree(xin, plan["leaf"], pos, w, layer.tree_depth, st.binary_input, _out_dtype(st))
-    return y.view(x.shape[0], layer.num_kernels, hq, wq)
+    y = y.view(x.shape[0], layer.num_kernels, hq, wq)
+    return st.fused_pool.torch_pool(y.float(), False) if soft_pool else y
 
 
 def dense_forward(layer, x):

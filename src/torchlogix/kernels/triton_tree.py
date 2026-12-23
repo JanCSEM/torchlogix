@@ -97,10 +97,10 @@ def _tree_root(x_ptr, leaf_ptr, leaf_t_ptr, thr_ptr, tstride, w_ptr, b, k, p, ok
 
 @triton.jit
 def _fwd_kernel(x_ptr, leaf_ptr, pos_ptr, w_ptr, y_ptr, arg_ptr, B, K, P, Q, Nsrc,
-                leaf_t_ptr, thr_ptr, tstride,
+                leaf_t_ptr, thr_ptr, tstride, and_ptr,
                 D: tl.constexpr, WIN: tl.constexpr, BINARY: tl.constexpr,
                 OUT_BF16: tl.constexpr, STORE_ARG: tl.constexpr, FOLD: tl.constexpr,
-                BLOCK: tl.constexpr):
+                ANDPOOL: tl.constexpr, BLOCK: tl.constexpr):
     k = tl.program_id(0)
     i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     valid = i < B * Q
@@ -108,15 +108,22 @@ def _fwd_kernel(x_ptr, leaf_ptr, pos_ptr, w_ptr, y_ptr, arg_ptr, B, K, P, Q, Nsr
     q = i % Q
     best = tl.full([BLOCK], float("-inf"), tl.float32)
     arg = tl.zeros([BLOCK], dtype=tl.int32)
+    if ANDPOOL:
+        # an AND channel takes the window minimum: the maximum of the negated roots, negated back
+        sign = tl.where(tl.load(and_ptr + k) != 0, -1.0, 1.0)
     for j in tl.static_range(WIN):
         p = tl.load(pos_ptr + q * WIN + j, mask=valid, other=-1)
         ok = valid & (p >= 0)
         root = _tree_root(x_ptr, leaf_ptr, leaf_t_ptr, thr_ptr, tstride, w_ptr, b, k, p, ok, K,
                           P, Nsrc, D, BINARY, FOLD, BLOCK)
+        if ANDPOOL:
+            root = root * sign
         # same rule as max_pool2d: first max on ties, a NaN always replaces (propagates)
         upd = ok & ((root > best) | (root != root))
         best = tl.where(upd, root, best)
         arg = tl.where(upd, j, arg)
+    if ANDPOOL:
+        best = best * sign
     o = (b.to(tl.int64) * K + k) * Q + q
     if OUT_BF16:
         tl.store(y_ptr + o, best.to(tl.bfloat16), mask=valid)
@@ -238,9 +245,10 @@ def _grid(k, items, block):
     return g
 
 
-def fwd(x, leaf, pos, w, depth, binary, out_dtype, need_arg, fold=None):
+def fwd(x, leaf, pos, w, depth, binary, out_dtype, need_arg, fold=None, andmask=None):
     """`fold = (leaf_t, thr, tstride)`: x is the raw fp32 input and the leaves are computed
-    in-kernel (see `_load_leaves`); None = the leaves are read from `x` as before."""
+    in-kernel (see `_load_leaves`); None = the leaves are read from `x` as before.
+    `andmask` (K,) uint8: the channels whose window reduction is the minimum; None = the maximum everywhere."""
     b, nsrc = x.shape
     k, p = leaf.shape[0], leaf.shape[1]
     q, win = pos.shape
@@ -252,10 +260,16 @@ def fwd(x, leaf, pos, w, depth, binary, out_dtype, need_arg, fold=None):
     grid = _grid(k, b * q, block)
     lt, thr, ts = fold if fold is not None else (None, None, 0)
     _fwd_kernel[grid](x, leaf, pos, w, y, arg, b, k, p, q, nsrc, lt, thr, ts,
+                      andmask if andmask is not None else w,
                       D=depth, WIN=win, BINARY=binary, OUT_BF16=(out_dtype == torch.bfloat16),
-                      STORE_ARG=store_arg, FOLD=fold is not None, BLOCK=block,
+                      STORE_ARG=store_arg, FOLD=fold is not None, ANDPOOL=andmask is not None, BLOCK=block,
                       enable_fp_fusion=False)
     return y, arg
+
+
+def tree_andpool(x, leaf, pos, w, andmask, depth, binary, out_dtype):
+    """Hard window pool per channel (OR / AND) on the fused tree, y (B, K, Q); `andmask` (K,) uint8."""
+    return fwd(x, leaf, pos, w, depth, binary, out_dtype, False, None, andmask)[0]
 
 
 def bwd(gy, x, leaf, pos, arg, w, depth, binary, need_gx, fold=None, want_gin=False):
@@ -340,22 +354,11 @@ def _slot_fwd_kernel(x_ptr, leaf_ptr, pos_ptr, w_ptr, pr_ptr, y_ptr, arg_ptr, B,
 
 
 @triton.jit
-def _slot_bwd_kernel(gy_ptr, x_ptr, leaf_ptr, pos_ptr, arg_ptr, w_ptr, pr_ptr, gx_ptr, gw_ptr, gp_ptr,
-                     B, N, P, Q, Nsrc, K: tl.constexpr, WIN: tl.constexpr, BINARY: tl.constexpr,
-                     NEED_GX: tl.constexpr, BLOCK: tl.constexpr):
-    n = tl.program_id(0)
-    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    valid = i < B * Q
-    b = i // Q
-    q = i % Q
-    o = (b.to(tl.int64) * N + n) * Q + q
-    if WIN > 1:
-        j = tl.load(arg_ptr + o, mask=valid, other=0).to(tl.int32)
-    else:
-        j = 0
-    p = tl.load(pos_ptr + q * WIN + j, mask=valid, other=-1)
-    ok = valid & (p >= 0)
-    g = tl.load(gy_ptr + o, mask=ok, other=0.0).to(tl.float32)
+def _slot_bwd_at(g, x_ptr, leaf_ptr, w_ptr, pr_ptr, gx_ptr, gw_ptr, gp_ptr, n, N, b, p, ok, P, Nsrc,
+                 K: tl.constexpr, BINARY: tl.constexpr, NEED_GX: tl.constexpr, BLOCK: tl.constexpr):
+    """Accumulate the gradients of the K slot gates of channel n at position p of the items b for the upstream
+    gradient g; returns the probability-weighted slot sum there."""
+    mix = tl.zeros([BLOCK], dtype=tl.float32)
     for s in tl.static_range(K):
         kk = s * N + n
         a, c, la, lb = _slot_taps(x_ptr, leaf_ptr, kk, b, p, ok, P, Nsrc, BINARY)
@@ -364,6 +367,7 @@ def _slot_bwd_kernel(gy_ptr, x_ptr, leaf_ptr, pos_ptr, arg_ptr, w_ptr, pr_ptr, g
         w2 = tl.load(w_ptr + kk * 4 + 2)
         w3 = tl.load(w_ptr + kk * 4 + 3)
         y = _slot_value(a, c, w0, w1, w2, w3, BINARY)
+        mix = mix + tl.load(pr_ptr + kk) * y
         gs = g * tl.load(pr_ptr + kk)
         zero = tl.zeros([BLOCK], dtype=tl.float32)
         tl.atomic_add(gp_ptr + kk, tl.sum(g * y, axis=0))
@@ -387,6 +391,98 @@ def _slot_bwd_kernel(gy_ptr, x_ptr, leaf_ptr, pos_ptr, arg_ptr, w_ptr, pr_ptr, g
                 xg = gx_ptr + b.to(tl.int64) * Nsrc
                 tl.atomic_add(xg + la, ga, mask=ok)
                 tl.atomic_add(xg + lb, gb, mask=ok)
+    return mix
+
+
+@triton.jit
+def _slot_bwd_kernel(gy_ptr, x_ptr, leaf_ptr, pos_ptr, arg_ptr, w_ptr, pr_ptr, gx_ptr, gw_ptr, gp_ptr,
+                     B, N, P, Q, Nsrc, K: tl.constexpr, WIN: tl.constexpr, BINARY: tl.constexpr,
+                     NEED_GX: tl.constexpr, BLOCK: tl.constexpr):
+    n = tl.program_id(0)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < B * Q
+    b = i // Q
+    q = i % Q
+    o = (b.to(tl.int64) * N + n) * Q + q
+    if WIN > 1:
+        j = tl.load(arg_ptr + o, mask=valid, other=0).to(tl.int32)
+    else:
+        j = 0
+    p = tl.load(pos_ptr + q * WIN + j, mask=valid, other=-1)
+    ok = valid & (p >= 0)
+    g = tl.load(gy_ptr + o, mask=ok, other=0.0).to(tl.float32)
+    _slot_bwd_at(g, x_ptr, leaf_ptr, w_ptr, pr_ptr, gx_ptr, gw_ptr, gp_ptr, n, N, b, p, ok, P, Nsrc,
+                 K, BINARY, NEED_GX, BLOCK)
+
+
+@triton.jit
+def _slot_pool_fwd_kernel(x_ptr, leaf_ptr, pos_ptr, w_ptr, pr_ptr, s_ptr, y_ptr, arg_ptr, B, N, P, Q, Nsrc,
+                          K: tl.constexpr, WIN: tl.constexpr, BINARY: tl.constexpr,
+                          STORE_ARG: tl.constexpr, BLOCK: tl.constexpr):
+    n = tl.program_id(0)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < B * Q
+    b = i // Q
+    q = i % Q
+    hi = tl.full([BLOCK], float("-inf"), tl.float32)
+    lo = tl.full([BLOCK], float("inf"), tl.float32)
+    ahi = tl.zeros([BLOCK], dtype=tl.int32)
+    alo = tl.zeros([BLOCK], dtype=tl.int32)
+    for j in tl.static_range(WIN):
+        p = tl.load(pos_ptr + q * WIN + j, mask=valid, other=-1)
+        ok = valid & (p >= 0)
+        mix = tl.zeros([BLOCK], dtype=tl.float32)
+        for s in tl.static_range(K):
+            kk = s * N + n
+            a, c, la, lb = _slot_taps(x_ptr, leaf_ptr, kk, b, p, ok, P, Nsrc, BINARY)
+            y = _slot_value(a, c, tl.load(w_ptr + kk * 4), tl.load(w_ptr + kk * 4 + 1),
+                            tl.load(w_ptr + kk * 4 + 2), tl.load(w_ptr + kk * 4 + 3), BINARY)
+            mix = mix + tl.load(pr_ptr + kk) * y
+        # first max and first min on ties, a NaN always replaces (propagates)
+        upd = ok & ((mix > hi) | (mix != mix))
+        hi = tl.where(upd, mix, hi)
+        ahi = tl.where(upd, j, ahi)
+        updl = ok & ((mix < lo) | (mix != mix))
+        lo = tl.where(updl, mix, lo)
+        alo = tl.where(updl, j, alo)
+    sw = tl.load(s_ptr + n)
+    o = (b.to(tl.int64) * N + n) * Q + q
+    tl.store(y_ptr + o, sw * hi + (1.0 - sw) * lo, mask=valid)
+    if STORE_ARG:
+        plane = B.to(tl.int64) * N * Q
+        tl.store(arg_ptr + o, ahi.to(tl.uint8), mask=valid)
+        tl.store(arg_ptr + plane + o, alo.to(tl.uint8), mask=valid)
+
+
+@triton.jit
+def _slot_pool_bwd_kernel(gy_ptr, x_ptr, leaf_ptr, pos_ptr, arg_ptr, w_ptr, pr_ptr, s_ptr, gx_ptr, gw_ptr, gp_ptr,
+                          gs_ptr, B, N, P, Q, Nsrc, K: tl.constexpr, WIN: tl.constexpr, BINARY: tl.constexpr,
+                          NEED_GX: tl.constexpr, BLOCK: tl.constexpr):
+    n = tl.program_id(0)
+    i = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < B * Q
+    b = i // Q
+    q = i % Q
+    o = (b.to(tl.int64) * N + n) * Q + q
+    if WIN > 1:
+        plane = B.to(tl.int64) * N * Q
+        jh = tl.load(arg_ptr + o, mask=valid, other=0).to(tl.int32)
+        jl = tl.load(arg_ptr + plane + o, mask=valid, other=0).to(tl.int32)
+    else:
+        jh = 0
+        jl = 0
+    sw = tl.load(s_ptr + n)
+    ph = tl.load(pos_ptr + q * WIN + jh, mask=valid, other=-1)
+    pl = tl.load(pos_ptr + q * WIN + jl, mask=valid, other=-1)
+    okh = valid & (ph >= 0)
+    okl = valid & (pl >= 0)
+    gh = tl.load(gy_ptr + o, mask=okh, other=0.0).to(tl.float32)
+    gl = tl.load(gy_ptr + o, mask=okl, other=0.0).to(tl.float32)
+    mh = _slot_bwd_at(gh * sw, x_ptr, leaf_ptr, w_ptr, pr_ptr, gx_ptr, gw_ptr, gp_ptr, n, N, b, ph, okh, P, Nsrc,
+                      K, BINARY, NEED_GX, BLOCK)
+    ml = _slot_bwd_at(gl * (1.0 - sw), x_ptr, leaf_ptr, w_ptr, pr_ptr, gx_ptr, gw_ptr, gp_ptr, n, N, b, pl, okl, P,
+                      Nsrc, K, BINARY, NEED_GX, BLOCK)
+    tl.atomic_add(gs_ptr + n, tl.sum(gh * mh - gl * ml, axis=0))
 
 
 def slot_fwd(x, leaf, pos, w, pr, binary, need_arg):
@@ -421,6 +517,45 @@ def slot_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx):
                            K=k, WIN=win, BINARY=binary, NEED_GX=need_gx, BLOCK=128,
                            enable_fp_fusion=False)
     return gx, gw, gp
+
+
+def slot_pool_fwd(x, leaf, pos, w, pr, sw, binary, need_arg):
+    """`slot_fwd` with a learned window pool: y = sw * window max + (1 - sw) * window min of the mixture.
+
+    sw: (N,) fp32 weight of the maximum per channel. arg (2, B, N, Q): first-max and first-min window slots.
+    """
+    b, nsrc = x.shape
+    k, n = pr.shape
+    p = leaf.shape[1]
+    q, win = pos.shape
+    y = torch.empty(b, n, q, dtype=torch.float32, device=x.device)
+    store_arg = bool(need_arg and win > 1)
+    arg = torch.empty(2, b, n, q, dtype=torch.uint8, device=x.device) if store_arg else \
+        torch.empty(0, dtype=torch.uint8, device=x.device)
+    grid = _grid(n, b * q, 128)
+    _slot_pool_fwd_kernel[grid](x, leaf, pos, w, pr, sw, y, arg, b, n, p, q, nsrc,
+                                K=k, WIN=win, BINARY=binary, STORE_ARG=store_arg, BLOCK=128,
+                                enable_fp_fusion=False)
+    return y, arg
+
+
+def slot_pool_bwd(gy, x, leaf, pos, arg, w, pr, sw, binary, need_gx):
+    """Gradients (gx or None, gw, gp, gs) of `slot_pool_fwd`."""
+    b, nsrc = x.shape
+    k, n = pr.shape
+    p = leaf.shape[1]
+    q, win = pos.shape
+    gw = torch.zeros_like(w, dtype=torch.float32)
+    gp = torch.zeros(k, n, dtype=torch.float32, device=x.device)
+    gs = torch.zeros(n, dtype=torch.float32, device=x.device)
+    need_gx = bool(need_gx and not binary)
+    gx = torch.zeros(b, nsrc, dtype=torch.float32, device=x.device) if need_gx else \
+        torch.empty(0, dtype=torch.float32, device=x.device)
+    grid = _grid(n, b * q, 128)
+    _slot_pool_bwd_kernel[grid](gy.contiguous(), x, leaf, pos, arg, w, pr, sw, gx, gw, gp, gs, b, n, p, q, nsrc,
+                                K=k, WIN=win, BINARY=binary, NEED_GX=need_gx, BLOCK=128,
+                                enable_fp_fusion=False)
+    return gx, gw, gp, gs
 
 
 @triton.jit

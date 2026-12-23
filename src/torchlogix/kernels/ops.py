@@ -341,3 +341,114 @@ def slot_mix(x: torch.Tensor, leaf, pos, w, pr, binary: bool) -> torch.Tensor:
     need_arg = bool(torch.is_grad_enabled() and (w.requires_grad or x.requires_grad or pr.requires_grad))
     y, _ = slot_fwd(x, leaf, pos, w, pr, binary, need_arg)
     return y
+
+
+# ----------------------------------------------------------------------------------
+# Slot mixture with a learned window pool: the pooled output is s * (window max) + (1 - s) * (window min) of the
+# mixture, per channel weight s (N,). Backward: the maximum's position gets s * gy, the minimum's (1 - s) * gy,
+# and gs = sum gy * (max - min).
+#
+#   slot_pool_fwd(x, leaf, pos, w, pr, s, binary, need_arg) -> (y, arg)         arg (2, B, N, Q): max slot, min slot
+#   slot_pool_bwd(gy, x, leaf, pos, arg, w, pr, s, binary, need_gx) -> (gx, gw, gp, gs)
+# ----------------------------------------------------------------------------------
+
+@torch.library.custom_op("torchlogix::slot_pool_fwd", mutates_args=())
+def slot_pool_fwd(x: torch.Tensor, leaf: torch.Tensor, pos: torch.Tensor, w: torch.Tensor, pr: torch.Tensor,
+                  s: torch.Tensor, binary: bool, need_arg: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+    impl = _impl(resolve_lang(x.device.type))
+    if impl is None:
+        y, arg = reference.slot_forward_pool(x, leaf, pos, w, pr, s, binary)
+        if not need_arg or pos.shape[1] == 1:
+            arg = arg.new_empty(0)
+        return y.contiguous(), arg.contiguous()
+    return impl.slot_pool_fwd(x, leaf, pos, w, pr, s, binary, need_arg)
+
+
+@slot_pool_fwd.register_fake
+def _(x, leaf, pos, w, pr, s, binary, need_arg):
+    b, (k, n), (q, win) = x.shape[0], pr.shape, pos.shape
+    y = x.new_empty((b, n, q), dtype=torch.float32)
+    arg = x.new_empty((2, b, n, q) if (need_arg and win > 1) else (0,), dtype=torch.uint8)
+    return y, arg
+
+
+@torch.library.custom_op("torchlogix::slot_pool_bwd", mutates_args=())
+def slot_pool_bwd(gy: torch.Tensor, x: torch.Tensor, leaf: torch.Tensor, pos: torch.Tensor, arg: torch.Tensor,
+                  w: torch.Tensor, pr: torch.Tensor, s: torch.Tensor, binary: bool, need_gx: bool
+                  ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_gx = bool(need_gx and not binary)
+    impl = _impl(resolve_lang(x.device.type))
+    if impl is None:
+        gx, gw, gp, gs = reference.slot_backward_pool(gy, x, leaf, pos, w, pr, s, binary, need_gx)
+    else:
+        gx, gw, gp, gs = impl.slot_pool_bwd(gy, x, leaf, pos, arg, w, pr, s, binary, need_gx)
+    if gx is None:
+        gx = gw.new_empty(0)
+    return gx, gw, gp, gs
+
+
+@slot_pool_bwd.register_fake
+def _(gy, x, leaf, pos, arg, w, pr, s, binary, need_gx):
+    gx = x.new_empty(x.shape if (need_gx and not binary) else (0,), dtype=torch.float32)
+    return gx, torch.empty_like(w), torch.empty_like(pr), torch.empty_like(s)
+
+
+def _slot_pool_setup(ctx, inputs, output):
+    x, leaf, pos, w, pr, s, binary, need_arg = inputs
+    _, arg = output
+    ctx.save_for_backward(x, leaf, pos, arg, w, pr, s)
+    ctx.binary = binary
+
+
+def _slot_pool_backward(ctx, gy, _garg):
+    x, leaf, pos, arg, w, pr, s = ctx.saved_tensors
+    need_gx = bool(ctx.needs_input_grad[0])
+    gx, gw, gp, gs = slot_pool_bwd(gy, x, leaf, pos, arg, w, pr, s, ctx.binary, need_gx)
+    gx = gx.to(x.dtype) if need_gx else None
+    return gx, None, None, gw, gp, gs, None, None
+
+
+slot_pool_fwd.register_autograd(_slot_pool_backward, setup_context=_slot_pool_setup)
+
+
+def slot_mix_pool(x: torch.Tensor, leaf, pos, w, pr, s, binary: bool) -> torch.Tensor:
+    """Run the fused slot-mixture op with a learned window pool; returns y (B, N, Q) (see `slot_mix`; `s` (N,))."""
+    need_arg = bool(torch.is_grad_enabled() and (w.requires_grad or x.requires_grad or pr.requires_grad
+                                                 or s.requires_grad))
+    y, _ = slot_pool_fwd(x, leaf, pos, w, pr, s, binary, need_arg)
+    return y
+
+
+# ----------------------------------------------------------------------------------
+# Hard window pool with a type per channel (OR = max, AND = min) on the fused tree: evaluation and frozen layers
+# only, no gradient.
+#
+#   tree_andpool_fwd(x, leaf, pos, w, andmask, depth, binary, out_bf16) -> y
+# ----------------------------------------------------------------------------------
+
+@torch.library.custom_op("torchlogix::tree_andpool_fwd", mutates_args=())
+def tree_andpool_fwd(x: torch.Tensor, leaf: torch.Tensor, pos: torch.Tensor, w: torch.Tensor,
+                     andmask: torch.Tensor, depth: int, binary: bool, out_bf16: bool) -> torch.Tensor:
+    out_dtype = torch.bfloat16 if out_bf16 else torch.float32
+    impl = _impl(resolve_lang(x.device.type))
+    if impl is None:
+        y, _ = reference.forward(x, leaf, pos, w, depth, binary, out_dtype, None, andmask.bool())
+        return y.contiguous()
+    return impl.tree_andpool(x, leaf, pos, w, andmask, depth, binary, out_dtype)
+
+
+@tree_andpool_fwd.register_fake
+def _(x, leaf, pos, w, andmask, depth, binary, out_bf16):
+    return x.new_empty((x.shape[0], leaf.shape[0], pos.shape[0]),
+                       dtype=torch.bfloat16 if out_bf16 else torch.float32)
+
+
+def tree_andpool(x: torch.Tensor, leaf, pos, w, andmask, depth: int, binary: bool, out_bf16: bool) -> torch.Tensor:
+    """Run the fused tree op whose window reduction is OR (max) or AND (min) per channel; returns y (B, K, Q).
+
+    andmask: (K,) bool, True where the channel's window reduction is the minimum
+    Raises when a gradient would be needed: the learned pool's hard form has none.
+    """
+    if torch.is_grad_enabled() and (x.requires_grad or w.requires_grad):
+        raise RuntimeError("tree_andpool is the hard (OR / AND) form and has no gradient: run it in eval mode or under no_grad")
+    return tree_andpool_fwd(x, leaf, pos, w, andmask.to(torch.uint8), depth, binary, out_bf16)

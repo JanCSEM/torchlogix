@@ -75,6 +75,14 @@ def conv_forward(layer, x, pool=None):
         out = win[..., 0]
         for j in range(1, win.shape[-1]):
             out = out | win[..., j]
+        if getattr(pool, "learned", False):                       # AND channels: the bitwise AND of the window instead
+            valid = (tab >= 0).to(out.device)                     # (Q, WIN); absent window elements do not enter an AND
+            neutral = torch.where(valid, win, torch.full_like(win, -1))
+            conj = neutral[..., 0]
+            for j in range(1, win.shape[-1]):
+                conj = conj & neutral[..., j]
+            mask = -pool.and_channels().to(out.device).to(torch.int64)[None, :, None]     # -1 on AND channels
+            out = (out & ~mask) | (conj & mask)
         return unpack(out, b).view(b, out.shape[1], hq, wq)
     return unpack(out, b).view(b, out.shape[1], ho, wo)
 

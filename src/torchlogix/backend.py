@@ -19,7 +19,7 @@ import torch
 from .layers.binarization import FixedBinarization
 from .layers.conv import LogicConv2d, LogicConv3d
 from .layers.dense import LogicDense
-from .layers.pool import OrPooling2d
+from .layers.pool import LearnedOrAndPooling2d, OrPooling2d
 from .connections import FixedConvConnections, FixedDenseConnections
 from .parametrization import LightLUTParametrization, RawLUTParametrization
 
@@ -102,7 +102,7 @@ def _pair_pools(model):
         if isinstance(mod, torch.nn.Sequential):
             kids = list(mod.children())
             for a, b in zip(kids, kids[1:]):
-                if isinstance(a, LogicConv2d) and isinstance(b, OrPooling2d):
+                if isinstance(a, LogicConv2d) and isinstance(b, (OrPooling2d, LearnedOrAndPooling2d)):
                     pairs.append((a, b))
     return pairs
 
@@ -239,7 +239,7 @@ def set_backend(model, lut_backend="torch", lut_compile=False, eval_backend="tor
     first = _binary_first(model) if binary_first is None else None
     if binary_first and layers:
         first = layers[0]
-    for pool in (m for m in model.modules() if isinstance(m, OrPooling2d)):
+    for pool in (m for m in model.modules() if isinstance(m, (OrPooling2d, LearnedOrAndPooling2d))):
         object.__setattr__(pool, "_absorbed_by", None)
         pool._lut_req = lut_backend if eval_backend == "torch" else f"{lut_backend}+{eval_backend}"
         pool._lut_ran = None
@@ -310,7 +310,7 @@ def backend_report(model) -> list:
                         "ran": st.ran,
                         "ran_train": st.ran_train, "ran_eval": st.ran_eval,
                         "lang": st.lang})
-        elif isinstance(m, OrPooling2d) and m._lut_req is not None:
-            out.append({"module": name, "type": "OrPooling2d", "lut_backend": m._lut_req,
+        elif isinstance(m, (OrPooling2d, LearnedOrAndPooling2d)) and m._lut_req is not None:
+            out.append({"module": name, "type": type(m).__name__, "lut_backend": m._lut_req,
                         "absorbed": m._absorbed_by is not None, "ran": m._lut_ran})
     return out

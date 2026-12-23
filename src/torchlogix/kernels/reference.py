@@ -70,14 +70,19 @@ def tree_roots(x, leaf, pos, w, depth, binary, fold=None):
     return out[..., 0]
 
 
-def forward(x, leaf, pos, w, depth, binary, out_dtype, fold=None):
+def forward(x, leaf, pos, w, depth, binary, out_dtype, fold=None, andmask=None):
+    """`andmask` (K,) bool: the channels whose window reduction is the minimum (AND) instead of the maximum (OR); the
+    first-max slot returned is that of the maximum either way, so it is only meaningful without a mask."""
     roots = tree_roots(x, leaf, pos, w, depth, binary, fold)       # (B, K, Q, WIN)
     q, win = pos.shape
     if win == 1:
         return roots[..., 0].to(out_dtype), roots.new_zeros(0, dtype=torch.uint8)
     valid = (pos >= 0)[None, None]
-    roots = torch.where(valid, roots, torch.full_like(roots, float("-inf")))
-    y, arg = roots.max(dim=-1)                                     # first max on ties
+    hi = torch.where(valid, roots, torch.full_like(roots, float("-inf")))
+    y, arg = hi.max(dim=-1)                                        # first max on ties
+    if andmask is not None:
+        lo = torch.where(valid, roots, torch.full_like(roots, float("inf"))).min(dim=-1).values
+        y = torch.where(andmask[None, :, None], lo, y)
     return y.to(out_dtype), arg.to(torch.uint8)
 
 
@@ -177,12 +182,11 @@ def backward_autograd(gy, x, leaf, pos, w, depth, binary, need_gx, fold=None):
     return (g[1] if len(g) > 1 else None), g[0]
 
 
-def slot_forward(x, leaf, pos, w, pr, binary):
-    """Slot mixture, (B, N, Q) and the first-max window slot (B, N, Q) uint8 (empty for WIN = 1).
+def slot_mixture(x, leaf, pos, w, pr, binary):
+    """Probability-weighted slot gates at every window position, (B, N, Q, WIN); garbage where pos < 0.
 
     x (B, Nsrc); leaf (K*N, P, 2, 1) slot-major (slot s of channel n is row s*N + n); pos (Q, WIN);
-    w (K*N*4) the slot LUT tables; pr (K, N) slot probabilities. Per window position the K slot gates are
-    summed in slot order with their probabilities, then the max over the window is taken on that mixture.
+    w (K*N*4) the slot LUT tables; pr (K, N) slot probabilities. The K slot gates are summed in slot order.
     """
     k, n = pr.shape
     posc = pos.long().clamp(min=0)
@@ -199,6 +203,16 @@ def slot_forward(x, leaf, pos, w, pr, binary):
     mix = pr[0][None, :, None, None] * g[:, 0]
     for s in range(1, k):
         mix = mix + pr[s][None, :, None, None] * g[:, s]
+    return mix
+
+
+def slot_forward(x, leaf, pos, w, pr, binary):
+    """Slot mixture, (B, N, Q) and the first-max window slot (B, N, Q) uint8 (empty for WIN = 1).
+
+    Per window position the K slot gates are summed in slot order with their probabilities (`slot_mixture`), then the
+    max over the window is taken on that mixture.
+    """
+    mix = slot_mixture(x, leaf, pos, w, pr, binary)
     q, win = pos.shape
     if win == 1:
         return mix[..., 0], mix.new_zeros(0, dtype=torch.uint8)
@@ -211,15 +225,19 @@ def slot_backward(gy, x, leaf, pos, w, pr, binary, need_gx):
     """(gx or None, gw, gp) of `slot_forward` with the kernels' algorithm: only the first-max window position of
     each output gets gradient, the K slot gates are recomputed there, grad_w and grad_pr are summed over samples
     and positions and grad_x is scatter-added. Runs without autograd (custom-op bodies cannot differentiate)."""
-    k, n = pr.shape
-    bsz, nsrc = x.shape
     q, win = pos.shape
     _, arg = slot_forward(x, leaf, pos, w, pr, binary)
-    sel = arg.long() if win > 1 else torch.zeros(bsz, n, q, dtype=torch.long)
+    sel = arg.long() if win > 1 else torch.zeros(x.shape[0], pr.shape[1], q, dtype=torch.long)
     p = pos.long()[torch.arange(q)[None, None, :], sel]                         # (B, N, Q) position of each output
     ok = (p >= 0).float()
-    p = p.clamp(min=0)
-    g = gy.float() * ok
+    return _slot_grads(gy.float() * ok, p.clamp(min=0), x, leaf, w, pr, binary, need_gx)[:3]
+
+
+def _slot_grads(g, p, x, leaf, w, pr, binary, need_gx):
+    """(gx or None, gw, gp, mix) of the K slot gates recomputed at positions `p` (B, N, Q) with upstream gradient `g`
+    (B, N, Q); `mix` (B, N, Q) is the probability-weighted slot sum there."""
+    k, n = pr.shape
+    bsz, nsrc = x.shape
     leaf4 = leaf.long().view(k, n, leaf.shape[1], 2)
     nidx = torch.arange(n)[None, :, None]
     rows = torch.arange(bsz)[:, None, None]
@@ -227,6 +245,7 @@ def slot_backward(gy, x, leaf, pos, w, pr, binary, need_gx):
     gw = torch.zeros(k, n, 4, dtype=torch.float32)
     gp = torch.zeros(k, n, dtype=torch.float32)
     gx = torch.zeros(bsz, nsrc, dtype=torch.float32) if need_gx and not binary else None
+    mix = torch.zeros(g.shape, dtype=torch.float32)
     for s in range(k):
         ia, ib = leaf4[s][nidx, p, 0], leaf4[s][nidx, p, 1]                      # (B, N, Q)
         a, b = x[rows, ia], x[rows, ib]
@@ -240,6 +259,7 @@ def slot_backward(gy, x, leaf, pos, w, pr, binary, need_gx):
             a, b = a.float(), b.float()
             bas = [(1 - a) * (1 - b), (1 - a) * b, a * (1 - b), a * b]
             y = lut(a, b, w0, w1, w2, w3)
+        mix = mix + pr[s][None, :, None] * y
         gs = g * pr[s][None, :, None]
         gp[s] = (g * y).sum(dim=(0, 2))
         gw[s] = torch.stack([(gs * m).sum(dim=(0, 2)) for m in bas], dim=-1)
@@ -248,4 +268,46 @@ def slot_backward(gy, x, leaf, pos, w, pr, binary, need_gx):
             gb = gs * ((w1 - w0) * (1 - a) + (w3 - w2) * a)
             for gg, ii in ((ga, ia), (gb, ib)):
                 gx.view(-1).index_add_(0, (rows * nsrc + ii).reshape(-1), gg.reshape(-1))
-    return gx, gw.reshape(-1), gp
+    return gx, gw.reshape(-1), gp, mix
+
+
+def slot_forward_pool(x, leaf, pos, w, pr, s, binary):
+    """Slot mixture with a learned window pool: (B, N, Q) = s * window max + (1 - s) * window min of the mixture, and
+    the first-max and first-min window slots (2, B, N, Q) uint8 (empty for WIN = 1).
+
+    s: (N,) weight of the maximum per channel
+    The other arguments are those of `slot_forward`.
+    """
+    k, n = pr.shape
+    q, win = pos.shape
+    mix = slot_mixture(x, leaf, pos, w, pr, binary)
+    sw = s[None, :, None]
+    if win == 1:
+        m = mix[..., 0]
+        return sw * m + (1 - sw) * m, mix.new_zeros(0, dtype=torch.uint8)
+    valid = (pos >= 0)[None, None]
+    hi, ahi = torch.where(valid, mix, torch.full_like(mix, float("-inf"))).max(dim=-1)
+    lo, alo = torch.where(valid, mix, torch.full_like(mix, float("inf"))).min(dim=-1)
+    return sw * hi + (1 - sw) * lo, torch.stack([ahi, alo]).to(torch.uint8)
+
+
+def slot_backward_pool(gy, x, leaf, pos, w, pr, s, binary, need_gx):
+    """(gx or None, gw, gp, gs) of `slot_forward_pool` with the kernels' algorithm: the maximum's position gets the
+    gradient s * gy, the minimum's (1 - s) * gy, and gs = sum gy (max - min) per channel."""
+    q, win = pos.shape
+    bsz, n = x.shape[0], pr.shape[1]
+    _, arg = slot_forward_pool(x, leaf, pos, w, pr, s, binary)
+    sw = s[None, :, None]
+    sel = arg.long() if win > 1 else torch.zeros(2, bsz, n, q, dtype=torch.long)
+    parts, mixes = [], []
+    for sel_j, scale in ((sel[0], sw), (sel[1], 1 - sw)):
+        p = pos.long()[torch.arange(q)[None, None, :], sel_j]
+        ok = (p >= 0).float()
+        got = _slot_grads(gy.float() * ok * scale, p.clamp(min=0), x, leaf, w, pr, binary, need_gx)
+        parts.append(got)
+        mixes.append(got[3])
+    ok_hi = (pos.long()[torch.arange(q)[None, None, :], sel[0]] >= 0).float()
+    ok_lo = (pos.long()[torch.arange(q)[None, None, :], sel[1]] >= 0).float()
+    gs = (gy.float() * (mixes[0] * ok_hi - mixes[1] * ok_lo)).sum(dim=(0, 2))
+    gx = parts[0][0] if parts[0][0] is None else parts[0][0] + parts[1][0]
+    return gx, parts[0][1] + parts[1][1], parts[0][2] + parts[1][2], gs
