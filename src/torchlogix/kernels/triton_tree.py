@@ -389,7 +389,124 @@ def _slot_bwd_kernel(gy_ptr, x_ptr, leaf_ptr, pos_ptr, arg_ptr, w_ptr, pr_ptr, g
                 tl.atomic_add(xg + lb, gb, mask=ok)
 
 
+# ----------------------------------------------------------------------------------
+# Slot mixture at one position without a pool window (every dense slot layer). The input is
+# read (inputs, batch), so the batch of one input is contiguous in memory for the leaf loads
+# and for the input-gradient atomics; the (batch, inputs) x and grad_x are transposed outside
+# the kernels. The atomics are relaxed: the sums are read only after the kernel has returned.
+# ----------------------------------------------------------------------------------
+
+@triton.jit
+def _slot_dense_fwd_kernel(x_ptr, leaf_ptr, w_ptr, pr_ptr, y_ptr, B, N,
+                           K: tl.constexpr, BINARY: tl.constexpr, BLOCK: tl.constexpr):
+    n = tl.program_id(0)
+    b = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    valid = b < B
+    mix = tl.zeros([BLOCK], dtype=tl.float32)
+    for s in tl.static_range(K):
+        kk = s * N + n
+        a = tl.load(x_ptr + tl.load(leaf_ptr + kk * 2).to(tl.int64) * B + b, mask=valid, other=0)
+        c = tl.load(x_ptr + tl.load(leaf_ptr + kk * 2 + 1).to(tl.int64) * B + b, mask=valid, other=0)
+        if not BINARY:
+            a = a.to(tl.float32)
+            c = c.to(tl.float32)
+        y = _slot_value(a, c, tl.load(w_ptr + kk * 4), tl.load(w_ptr + kk * 4 + 1),
+                        tl.load(w_ptr + kk * 4 + 2), tl.load(w_ptr + kk * 4 + 3), BINARY)
+        mix = mix + tl.load(pr_ptr + kk) * y
+    tl.store(y_ptr + b.to(tl.int64) * N + n, mix, mask=valid)
+
+
+@triton.jit
+def _slot_dense_bwd_kernel(gy_ptr, x_ptr, leaf_ptr, w_ptr, pr_ptr, gx_ptr, gw_ptr, gp_ptr, B, N,
+                           K: tl.constexpr, BINARY: tl.constexpr, NEED_GX: tl.constexpr,
+                           BLOCK: tl.constexpr):
+    n = tl.program_id(0)
+    b = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    valid = b < B
+    g = tl.load(gy_ptr + b.to(tl.int64) * N + n, mask=valid, other=0.0).to(tl.float32)
+    for s in tl.static_range(K):
+        kk = s * N + n
+        la = tl.load(leaf_ptr + kk * 2).to(tl.int64) * B + b
+        lb = tl.load(leaf_ptr + kk * 2 + 1).to(tl.int64) * B + b
+        a = tl.load(x_ptr + la, mask=valid, other=0)
+        c = tl.load(x_ptr + lb, mask=valid, other=0)
+        if not BINARY:
+            a = a.to(tl.float32)
+            c = c.to(tl.float32)
+        w0 = tl.load(w_ptr + kk * 4)
+        w1 = tl.load(w_ptr + kk * 4 + 1)
+        w2 = tl.load(w_ptr + kk * 4 + 2)
+        w3 = tl.load(w_ptr + kk * 4 + 3)
+        y = _slot_value(a, c, w0, w1, w2, w3, BINARY)
+        gs = g * tl.load(pr_ptr + kk)
+        zero = tl.zeros([BLOCK], dtype=tl.float32)
+        tl.atomic_add(gp_ptr + kk, tl.sum(g * y, axis=0), sem="relaxed")
+        if BINARY:
+            pa = a != 0
+            pb = c != 0
+            na = a == 0
+            nb = c == 0
+            tl.atomic_add(gw_ptr + kk * 4, tl.sum(tl.where(na & nb, gs, zero), axis=0), sem="relaxed")
+            tl.atomic_add(gw_ptr + kk * 4 + 1, tl.sum(tl.where(na & pb, gs, zero), axis=0), sem="relaxed")
+            tl.atomic_add(gw_ptr + kk * 4 + 2, tl.sum(tl.where(pa & nb, gs, zero), axis=0), sem="relaxed")
+            tl.atomic_add(gw_ptr + kk * 4 + 3, tl.sum(tl.where(pa & pb, gs, zero), axis=0), sem="relaxed")
+        else:
+            tl.atomic_add(gw_ptr + kk * 4, tl.sum(gs * ((1.0 - a) * (1.0 - c)), axis=0), sem="relaxed")
+            tl.atomic_add(gw_ptr + kk * 4 + 1, tl.sum(gs * ((1.0 - a) * c), axis=0), sem="relaxed")
+            tl.atomic_add(gw_ptr + kk * 4 + 2, tl.sum(gs * (a * (1.0 - c)), axis=0), sem="relaxed")
+            tl.atomic_add(gw_ptr + kk * 4 + 3, tl.sum(gs * (a * c), axis=0), sem="relaxed")
+            if NEED_GX:
+                ga = gs * ((w2 - w0) * (1.0 - c) + (w3 - w1) * c)
+                gb = gs * ((w1 - w0) * (1.0 - a) + (w3 - w2) * a)
+                tl.atomic_add(gx_ptr + la, ga, mask=valid, sem="relaxed")
+                tl.atomic_add(gx_ptr + lb, gb, mask=valid, sem="relaxed")
+
+
+def _one_position(leaf, pos) -> bool:
+    """True for a slot mixture with one position and no pool window (every dense layer): the dense kernels."""
+    return leaf.shape[1] == 1 and pos.numel() == 1
+
+
+def _slot_dense_fwd(x, leaf, w, pr, binary):
+    """`slot_fwd` at one position: y (B, N, 1) and the empty window slot."""
+    b = x.shape[0]
+    k, n = pr.shape
+    y = torch.empty(b, n, 1, dtype=torch.float32, device=x.device)
+    _slot_dense_fwd_kernel[_grid(n, b, 128)](x.t().contiguous(), leaf, w, pr, y, b, n,
+                                             K=k, BINARY=binary, BLOCK=128, enable_fp_fusion=False)
+    return y, torch.empty(0, dtype=torch.uint8, device=x.device)
+
+
+def _slot_dense_bwd(gy, x, leaf, w, pr, binary, need_gx):
+    """`slot_bwd` at one position: (grad_x (B, Nsrc) or empty, grad_w, grad_pr)."""
+    b, nsrc = x.shape
+    k, n = pr.shape
+    gw = torch.zeros_like(w, dtype=torch.float32)
+    gp = torch.zeros(k, n, dtype=torch.float32, device=x.device)
+    need_gx = bool(need_gx and not binary)
+    gx = torch.zeros(nsrc, b, dtype=torch.float32, device=x.device) if need_gx else \
+        torch.empty(0, dtype=torch.float32, device=x.device)
+    _slot_dense_bwd_kernel[_grid(n, b, 128)](gy.contiguous(), x.t().contiguous(), leaf, w, pr, gx, gw, gp, b, n,
+                                             K=k, BINARY=binary, NEED_GX=need_gx, BLOCK=128,
+                                             enable_fp_fusion=False)
+    return (gx.t().contiguous() if need_gx else gx), gw, gp
+
+
 def slot_fwd(x, leaf, pos, w, pr, binary, need_arg):
+    """`_slot_dense_fwd` for one position without a window, else `_slot_windowed_fwd`."""
+    if _one_position(leaf, pos):
+        return _slot_dense_fwd(x, leaf, w, pr, binary)
+    return _slot_windowed_fwd(x, leaf, pos, w, pr, binary, need_arg)
+
+
+def slot_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx):
+    """`_slot_dense_bwd` for one position without a window, else `_slot_windowed_bwd`."""
+    if _one_position(leaf, pos):
+        return _slot_dense_bwd(gy, x, leaf, w, pr, binary, need_gx)
+    return _slot_windowed_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx)
+
+
+def _slot_windowed_fwd(x, leaf, pos, w, pr, binary, need_arg):
     """x (B, Nsrc); leaf (K*N, P, 2, 1) slot-major; pos (Q, WIN); w (K*N*4); pr (K, N) fp32."""
     b, nsrc = x.shape
     k, n = pr.shape
@@ -406,7 +523,8 @@ def slot_fwd(x, leaf, pos, w, pr, binary, need_arg):
     return y, arg
 
 
-def slot_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx):
+def _slot_windowed_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx):
+    """Gradients of `_slot_windowed_fwd`: (grad_x (B, Nsrc) or empty, grad_w, grad_pr)."""
     b, nsrc = x.shape
     k, n = pr.shape
     p = leaf.shape[1]
