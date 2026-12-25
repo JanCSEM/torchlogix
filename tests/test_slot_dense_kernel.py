@@ -12,39 +12,44 @@ K = 4
 SIZES = [(37, 11), (500, 1300), (70001, 3000)]
 # one sample, a partial block, one full block and a last batch block that is not full
 BATCHES = [1, 5, 128, 200]
+# (binary, need_gx): a float input with and without an input gradient, and binary bits
+INPUTS = [(False, True), (False, False), (True, False)]
 
 
-def case(src, n, b, binary):
+def case(src, n, b, binary, k=K):
     """Random inputs, wiring, tables, probabilities and output gradient on the GPU."""
     g = torch.Generator().manual_seed(src + n + b)
     x = torch.rand(b, src, generator=g)
     x = (x > 0.5).to(torch.uint8) if binary else x
-    leaf = torch.randint(src, (K * n, 1, 2, 1), generator=g, dtype=torch.int32)
+    leaf = torch.randint(src, (k * n, 1, 2, 1), generator=g, dtype=torch.int32)
     pos = torch.zeros(1, 1, dtype=torch.int32)
-    w = torch.randn(K * n * 4, generator=g)
-    pr = torch.softmax(torch.randn(K, n, generator=g), 0)
+    w = torch.randn(k * n * 4, generator=g)
+    pr = torch.softmax(torch.randn(k, n, generator=g), 0)
     gy = torch.randn(b, n, 1, generator=g)
     return [t.cuda() for t in (x, leaf, pos, w, pr, gy)]
 
 
-@pytest.mark.parametrize("binary", [False, True])
+@pytest.mark.parametrize("binary, need_gx", INPUTS, ids=["float-input-grad", "float-no-input-grad", "binary"])
+@pytest.mark.parametrize("k", [4, 16])
 @pytest.mark.parametrize("batch", BATCHES)
 @pytest.mark.parametrize("src, n", SIZES)
-def test_the_one_position_kernels_equal_the_windowed_kernels(src, n, batch, binary):
+def test_the_one_position_kernels_equal_the_windowed_kernels(src, n, batch, k, binary, need_gx):
     from torchlogix.kernels import triton_tree as tt
-    x, leaf, pos, w, pr, gy = case(src, n, batch, binary)
+    x, leaf, pos, w, pr, gy = case(src, n, batch, binary, k)
     y_old, _ = tt._slot_windowed_fwd(x, leaf, pos, w, pr, binary, False)
     y_new, arg = tt.slot_fwd(x, leaf, pos, w, pr, binary, True)
     assert torch.equal(y_new, y_old)
     assert arg.numel() == 0
-    old = tt._slot_windowed_bwd(gy, x, leaf, pos, arg, w, pr, binary, not binary)
-    new = tt.slot_bwd(gy, x, leaf, pos, arg, w, pr, binary, not binary)
+    old = tt._slot_windowed_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx)
+    new = tt.slot_bwd(gy, x, leaf, pos, arg, w, pr, binary, need_gx)
+    assert bool(new[0].numel()) == need_gx
     for name, a, b_ in zip(("grad_x", "grad_w", "grad_pr"), new, old):
         assert a.shape == b_.shape
         if not a.numel():
             continue
         diff = (a - b_).abs().max().item() / b_.abs().max().item()
-        print(f"{name} src={src} n={n} batch={batch} binary={binary}: relative max difference {diff:.2e}")
+        print(f"{name} src={src} n={n} batch={batch} k={k} binary={binary} need_gx={need_gx}: "
+              f"relative max difference {diff:.2e}")
         assert diff < 1e-5
 
 
