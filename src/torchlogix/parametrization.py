@@ -19,6 +19,7 @@ from .functional import (
     weighted_light_basis_sum,
     softmax,
     sigmoid,
+    sin01,
     gumbel_sigmoid,
 )
 
@@ -67,6 +68,7 @@ class LUTParametrization(torch.nn.Module, ABC):
         residual_frac: float = 0.95,
         residual_logit: float = 4.0,
         residual_offset: float = 3.0,
+        entry_activation: str = "sigmoid",
     ):
         """Initialize parametrization.
 
@@ -88,6 +90,8 @@ class LUTParametrization(torch.nn.Module, ABC):
             residual_offset: Mean |logit| of the wire entries (weight_init="residual", light
                 parametrization only): the lower half of a table starts at -offset, the upper
                 half at +offset, before the N(0, 1) noise.
+            entry_activation: Truth-table entry activation ("sigmoid" or "sin01", light
+                parametrization only).
         """
         super().__init__()
         self.lut_rank = lut_rank
@@ -99,7 +103,12 @@ class LUTParametrization(torch.nn.Module, ABC):
             raise ValueError(
                 f"forward_sampling must be one of {valid_modes}, got {forward_sampling}"
             )
+        if entry_activation not in ("sigmoid", "sin01"):
+            raise ValueError(
+                f"entry_activation must be 'sigmoid' or 'sin01', got {entry_activation!r}"
+            )
         self.forward_sampling = forward_sampling
+        self.entry_activation = entry_activation
         # For weight_init="residual-frac": the share of gates that start as the
         # pass-through wire, and the |logit| every gate is written at. Both wires
         # and non-wires get the SAME magnitude, so no entry starts undecided.
@@ -215,6 +224,9 @@ class RawLUTParametrization(LUTParametrization):
         if self.residual_offset != 3.0:
             raise ValueError(f"residual_offset is read by the light parametrization only, got "
                              f"{self.residual_offset} for {type(self).__name__}")
+        if self.entry_activation != "sigmoid":
+            raise ValueError(f"entry_activation is read by the light parametrization only, got "
+                             f"{self.entry_activation!r} for {type(self).__name__}")
         if lut_rank != 2:
             raise ValueError("Raw parametrization currently only supports lut_rank=2")
         # Number of possible Boolean functions (not just truth table entries)
@@ -406,6 +418,9 @@ class WarpLUTParametrization(LUTParametrization):
         if self.residual_offset != 3.0:
             raise ValueError(f"residual_offset is read by the light parametrization only, got "
                              f"{self.residual_offset} for {type(self).__name__}")
+        if self.entry_activation != "sigmoid":
+            raise ValueError(f"entry_activation is read by the light parametrization only, got "
+                             f"{self.entry_activation!r} for {type(self).__name__}")
         if lut_rank not in [1, 2, 4, 6]:
             raise ValueError(
                 f"Hard-coded Walsh basis only supports lut_rank in [1, 2, 4, 6], got {lut_rank}"
@@ -560,6 +575,10 @@ class LightLUTParametrization(LUTParametrization):
             raise ValueError(
                 f"Hard-coded Light basis only supports lut_rank in [2, 4, 6], got {lut_rank}"
             )
+        if self.entry_activation == "sin01" and self.forward_sampling in ("gumbel_soft", "gumbel_hard"):
+            raise ValueError(
+                f"entry_activation='sin01' does not support forward_sampling={self.forward_sampling!r}"
+            )
 
     @torch.compiler.disable
     def init_weights(
@@ -572,6 +591,9 @@ class LightLUTParametrization(LUTParametrization):
             weights = torch.randn(num_neurons, lut_entries, device=device)
             weights[:, :lut_entries // 2] -= self.residual_offset
             weights[:, lut_entries // 2:] += self.residual_offset
+            if self.entry_activation == "sin01":
+                u = (2.0 * torch.sigmoid(weights) - 1.0).clamp(-1.0 + 1e-7, 1.0 - 1e-7)
+                return torch.asin(u) * self.temperature
             return weights
         elif self.weight_init == "residual-frac":
             # `residual_frac` of gates start as the pass-through wire; the rest as a
@@ -587,7 +609,11 @@ class LightLUTParametrization(LUTParametrization):
             # ⚠ Address order is MSB-first: light_basis is
             # [(1-A)(1-B), (1-A)B, A(1-B), AB], so address = 2*A + B and the
             # pass-through of A is the UPPER half of the table.
-            lam = self.residual_logit
+            if self.entry_activation == "sin01":
+                p = torch.sigmoid(torch.tensor(self.residual_logit, dtype=torch.float64)).item()
+                lam = math.asin(2.0 * p - 1.0) * self.temperature
+            else:
+                lam = self.residual_logit
             a = torch.arange(lut_entries, device=device)
             wire = (a >= lut_entries // 2).float()                    # pass-through of A
             tables = (torch.rand(num_neurons, lut_entries, device=device) < 0.5).float()
@@ -603,6 +629,9 @@ class LightLUTParametrization(LUTParametrization):
             tables[keep] = wire
             return (tables * 2.0 - 1.0) * lam                          # {0,1} -> -+lam
         elif self.weight_init == "random":
+            if self.entry_activation == "sin01":
+                u = (2.0 * torch.rand(num_neurons, lut_entries, device=device) - 1.0).clamp(-1.0 + 1e-7, 1.0 - 1e-7)
+                return torch.asin(u) * self.temperature
             return torch.rand(num_neurons, lut_entries, device=device)
         else:
             raise ValueError(self.weight_init)
@@ -646,7 +675,15 @@ class LightLUTParametrization(LUTParametrization):
 
 
     def _sample_train(self, weights: torch.Tensor) -> torch.Tensor:
-        """Apply sigmoid/gumbel_sigmoid based on forward_sampling mode."""
+        """Apply sigmoid/gumbel_sigmoid/sin01 based on entry_activation and forward_sampling."""
+        if self.entry_activation == "sin01":
+            if self.forward_sampling == "soft":
+                return sin01(weights, tau=self.temperature, hard=False)
+            if self.forward_sampling == "hard":
+                return sin01(weights, tau=self.temperature, hard=True)
+            raise ValueError(
+                f"entry_activation='sin01' does not support forward_sampling={self.forward_sampling!r}"
+            )
         if self.forward_sampling == "soft":
             return sigmoid(weights, tau=self.temperature, hard=False)
         elif self.forward_sampling == "hard":
@@ -657,14 +694,14 @@ class LightLUTParametrization(LUTParametrization):
             return gumbel_sigmoid(weights, tau=self.temperature, hard=True)
 
     def _sample_eval(self, weights: torch.Tensor) -> torch.Tensor:
-        """Threshold at 0 for discrete output."""
-        return (weights > 0).to(dtype=torch.float32)
+        """Threshold entries according to entry_activation for discrete output."""
+        return self.hard_table(weights).to(dtype=torch.float32)
 
     def table_entries(self, weights: torch.Tensor, training: bool) -> torch.Tensor:
         """The four table entries per LUT that the fused, lookup and packed kernels consume.
 
         weights: (..., 4) entry logits
-        training: sigmoid entries (train mode) or thresholded entries (eval mode)
+        training: sigmoid/sin01 entries (train mode) or thresholded entries (eval mode)
         """
         return self._sample_train(weights) if training else self._sample_eval(weights)
 
@@ -678,11 +715,21 @@ class LightLUTParametrization(LUTParametrization):
 
     def hard_table(self, weights: torch.Tensor) -> torch.Tensor:
         """Boolean (..., 4) truth table of the committed LUT."""
+        if self.entry_activation == "sin01":
+            return torch.sin(weights / self.temperature) > 0
         return weights > 0
 
+    def freeze_value(self, committed: torch.Tensor) -> torch.Tensor:
+        """Return saturated logits matching the committed Boolean entries.
+
+        committed: boolean tensor of committed truth-table entries
+        """
+        mag = (math.pi / 2.0) * self.temperature if self.entry_activation == "sin01" else 120.0
+        pos = torch.tensor(mag, dtype=torch.float32, device=committed.device)
+        return torch.where(committed, pos, -pos)
+
     def get_luts(self, weight: torch.Tensor) -> torch.Tensor:
-        luts = weight > 0
-        return luts
+        return self.hard_table(weight)
 
     def get_luts_and_ids(self, weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.lut_rank <= 4, "LUT IDs only supported for lut_rank <= 4 due to combinatorial explosion."
@@ -728,6 +775,9 @@ class FixedOpLUTParametrization(LUTParametrization):
             raise ValueError("Fixed-op parametrization currently only supports lut_rank=2")
         if forward_sampling != "soft":
             raise ValueError("Fixed-op parametrization has no sampling: forward_sampling must be 'soft'")
+        if self.entry_activation != "sigmoid":
+            raise ValueError(f"entry_activation is read by the light parametrization only, got "
+                             f"{self.entry_activation!r} for {type(self).__name__}")
         if weight_init != "one-of-each":
             raise ValueError(f"Fixed-op weight_init must be 'one-of-each', got {weight_init!r}")
         self.num_functions = 1 << self.lut_entries

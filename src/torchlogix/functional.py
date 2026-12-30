@@ -240,6 +240,21 @@ def sigmoid(logits, hard=False, tau=1.0):
         return (y_hard - y_soft).detach() + y_soft
     return y_soft
 
+
+def sin01(logits: torch.Tensor, hard: bool = False, tau: float = 1.0) -> torch.Tensor:
+    """Map logits periodically into [0, 1] via 0.5 * (1 + sin(logits / tau)).
+
+    logits: entry logit tensor
+    hard: if True, apply straight-through thresholding at sin(logits / tau) > 0
+    tau: temperature divisor applied to logits
+    """
+    s = torch.sin(logits / tau)
+    y_soft = 0.5 * (1.0 + s)
+    if hard:
+        y_hard = (s > 0).float()
+        return (y_hard - y_soft).detach() + y_soft
+    return y_soft
+
 ##################################################################
 
 def fwht(x: torch.Tensor, n: int) -> torch.Tensor:
